@@ -7,6 +7,7 @@ import type { CameraAngle, DisplayMode, FrameSample, PhaseTimes } from '../engin
 import { sampleContentBoxMulti, scanVideo } from '../inference/scan';
 import { cropAspect, FULL_BOX, stageGeometry } from '../engine/zoom';
 import { adjustTrimEnd, scrubSecondsPerWidth, slideTrim, TRIM_DEFAULT_SEC } from '../engine/trim';
+import { playAction, shouldStopAtEnd } from '../engine/playback';
 import { appendHistory, loadSettings, saveSettings, type Settings } from '../storage/store';
 
 const PHASE_LABELS: [keyof PhaseTimes, string][] = [
@@ -53,6 +54,7 @@ export default function App() {
   const cancelRef = useRef({ cancelled: false });
   const dragRef = useRef<{ x: number; y: number; handle: RoiHandle | 'move' } | null>(null);
   const scrubRef = useRef<{ x: number; start: number; width: number } | null>(null);
+  const restartingRef = useRef(false);
   const [contentBox, setContentBox] = useState<Roi>({ x0: 0, y0: 0, x1: 1, y1: 1 });
   const [videoSize, setVideoSize] = useState<[number, number]>([16, 9]);
 
@@ -281,11 +283,23 @@ export default function App() {
     const v = videoRef.current; if (!v) return;
     v.currentTime = Math.max(trim[0], Math.min(trim[1], t));
   };
-  const togglePlay = () => {
+  const togglePlay = async () => {
     const v = videoRef.current; if (!v) return;
-    if (playing) { v.pause(); return; }
-    if (v.currentTime >= trim[1] - 0.05 || v.currentTime < trim[0]) v.currentTime = trim[0];
-    void v.play();
+    const action = playAction(v.paused, v.currentTime, trim[0], trim[1]);
+    if (action === 'pause') { v.pause(); return; }
+    try {
+      if (action === 'restart') {
+        restartingRef.current = true;
+        await new Promise<void>((resolve) => {
+          const done = () => { v.removeEventListener('seeked', done); resolve(); };
+          v.addEventListener('seeked', done);
+          v.currentTime = trim[0];
+          setTimeout(done, 800);
+        });
+      }
+      await v.play();
+    } catch { /* play interrupted; next tap retries from actual paused state */ }
+    finally { restartingRef.current = false; }
   };
   const seekPhase = (key: keyof PhaseTimes) => {
     if (!result) return;
@@ -300,7 +314,7 @@ export default function App() {
         <video ref={videoRef} src={videoUrl ?? undefined} playsInline muted preload="metadata"
           onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)}
           onTimeUpdate={(e) => { const v = e.currentTarget;
-            if (result && v.currentTime >= trim[1]) { v.pause(); v.currentTime = trim[1]; } }} onLoadedMetadata={(e) => {
+            if (result && shouldStopAtEnd(v.currentTime, trim[1], v.seeking, restartingRef.current)) { v.pause(); } }} onLoadedMetadata={(e) => {
             const v = e.currentTarget; if (result) return; const d = v.duration;
             setDuration(d); setTrim([0, Math.min(d, TRIM_DEFAULT_SEC)]);
             if (v.videoWidth) setVideoSize([v.videoWidth, v.videoHeight]);
@@ -385,7 +399,7 @@ export default function App() {
           </div>
           <p className="hint">開始画面：枠外スワイプで開始時刻（終了も連動）／枠内は枠調整</p>
           <div className="row">
-            <button onClick={() => { const v = videoRef.current; if (!v) return; if (playing) v.pause(); else void v.play(); }}>{playing ? '一時停止' : '再生'}</button>
+            <button onClick={() => { const v = videoRef.current; if (!v) return; if (!v.paused) v.pause(); else void v.play().catch(()=>{}); }}>{playing ? '一時停止' : '再生'}</button>
             <button onClick={() => { const v = videoRef.current; if (v) { v.pause(); v.currentTime = Math.max(0, v.currentTime - 0.033); } }}>−1コマ</button>
             <button onClick={() => { const v = videoRef.current; if (v) { v.pause(); v.currentTime = Math.min(duration, v.currentTime + 0.033); } }}>+1コマ</button>
             <button onClick={() => { const v = videoRef.current; if (v) applyStart(v.currentTime); }}>ここを開始に設定</button>
