@@ -9,6 +9,7 @@ import { cropAspect, FULL_BOX, stageGeometry } from '../engine/zoom';
 import { adjustTrimEnd, scrubSecondsPerWidth, slideTrim, TRIM_DEFAULT_SEC } from '../engine/trim';
 import { playAction, shouldStopAtEnd } from '../engine/playback';
 import { appendHistory, loadSettings, saveSettings, type Settings } from '../storage/store';
+import { deleteRecent, getRecent, listRecent, saveRecent } from '../storage/videos';
 
 const PHASE_LABELS: [keyof PhaseTimes, string][] = [
   ['setup', '構え'], ['takeback', 'テイクバック最深点'], ['release', 'リリース'], ['follow', 'フォロースルー終了'],
@@ -45,7 +46,13 @@ export default function App() {
   const [zoomRoi, setZoomRoi] = useState(true);
   const [tab, setTab] = useState<'summary'|'phases'|'adjust'>('summary');
   const [settingsOpen, setSettingsOpen] = useState(true);
-  const endVideoRef = useRef<HTMLVideoElement>(null);
+  const [chipOpen, setChipOpen] = useState(false);
+  const [zoom2, setZoom2] = useState(false);
+  const [curTime, setCurTime] = useState(0);
+  const [recent, setRecent] = useState<Awaited<ReturnType<typeof listRecent>>>([]);
+  const [videoName, setVideoName] = useState('');
+  const [dotAdj, setDotAdj] = useState<Record<number, {x:number;y:number}>>({});
+  const [dotDrag, setDotDrag] = useState<number | null>(null);
   const playerRef = useRef<HTMLDivElement>(null);
   const showVideo = () => playerRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
   const [delegateNote, setDelegateNote] = useState('');
@@ -59,6 +66,7 @@ export default function App() {
   const [videoSize, setVideoSize] = useState<[number, number]>([16, 9]);
 
   useEffect(() => { saveSettings(settings); }, [settings]);
+  useEffect(() => { void listRecent().then(setRecent); }, []);
   useEffect(() => () => { if (videoUrl) URL.revokeObjectURL(videoUrl); }, [videoUrl]);
 
   const recompute = (
@@ -102,7 +110,9 @@ export default function App() {
     setSnapshots(out);
   };
 
+  const pendingFileRef = useRef<File | null>(null);
   const onFile = (file: File) => {
+    pendingFileRef.current = file; setVideoName(file.name); setChipOpen(false);
     setError('');
     if (/\.mov$/i.test(file.name) || file.type === 'video/quicktime') {
       const probe = document.createElement('video');
@@ -223,7 +233,7 @@ export default function App() {
         ctx.fillStyle = fill; ctx.fill();
         ctx.lineWidth = 1.5; ctx.strokeStyle = '#081217'; ctx.stroke();
       };
-      for (const i of throwSide) dot(p[i].x, p[i].y, 5, '#ffffff');
+      for (const i of throwSide) { const o = dotAdj[i] ?? {x:0,y:0}; dot(p[i].x+o.x, p[i].y+o.y, 5, '#ffffff'); }
       dot(p[2].x, p[2].y, 3.5, '#67E8F9'); dot(p[5].x, p[5].y, 3.5, '#67E8F9');
       if (frame.eyes) {
         dot(frame.eyes.left.x, frame.eyes.left.y, 3, '#2DD4BF');
@@ -242,7 +252,7 @@ export default function App() {
     };
     draw();
     return () => cancelAnimationFrame(raf);
-  }, [result, skeletonOn, settings.handedness]);
+  }, [result, skeletonOn, settings.handedness, dotAdj]);
 
   const adjustPhase = (key: keyof PhaseTimes, delta: number | 'current') => {
     if (!result) return;
@@ -262,7 +272,12 @@ export default function App() {
 
   // Zoom: pre-analysis shows content (black bars hidden); post-analysis
   // defaults to ROI crop, toggleable to full video.
-  const viewBox = result ? (zoomRoi ? roiBox : FULL_BOX) : contentBox;
+  const zoomBox = (() => { const cx = (roiBox.x0 + roiBox.x1) / 2, cy = (roiBox.y0 + roiBox.y1) / 2;
+    const w = (contentBox.x1 - contentBox.x0) / 2, h = (contentBox.y1 - contentBox.y0) / 2;
+    const x0 = Math.max(contentBox.x0, Math.min(contentBox.x1 - w, cx - w / 2));
+    const y0 = Math.max(contentBox.y0, Math.min(contentBox.y1 - h, cy - h / 2));
+    return { x0, y0, x1: x0 + w, y1: y0 + h }; })();
+  const viewBox = result ? (zoomRoi ? roiBox : FULL_BOX) : (zoom2 ? zoomBox : contentBox);
   const viewAspect = cropAspect(viewBox, videoSize[0], videoSize[1]);
   const stage = stageGeometry(viewBox);
 
@@ -274,10 +289,6 @@ export default function App() {
     const next = slideTrim(start, width, duration);
     setTrim(next); seekPreview(next[0]);
   };
-  useEffect(() => {
-    const v = endVideoRef.current;
-    if (v && !result && Math.abs(v.currentTime - trim[1]) > 0.05) v.currentTime = trim[1];
-  }, [trim, result, videoUrl]);
 
   const clampSeek = (t: number) => {
     const v = videoRef.current; if (!v) return;
@@ -313,12 +324,21 @@ export default function App() {
         left: `${stage.leftPct}%`, top: `${stage.topPct}%` }}>
         <video ref={videoRef} src={videoUrl ?? undefined} playsInline muted preload="metadata"
           onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)}
-          onTimeUpdate={(e) => { const v = e.currentTarget;
+          onTimeUpdate={(e) => { const v = e.currentTarget; setCurTime(v.currentTime);
             if (result && shouldStopAtEnd(v.currentTime, trim[1], v.seeking, restartingRef.current)) { v.pause(); } }} onLoadedMetadata={(e) => {
             const v = e.currentTarget; if (result) return; const d = v.duration;
             setDuration(d); setTrim([0, Math.min(d, TRIM_DEFAULT_SEC)]);
             if (v.videoWidth) setVideoSize([v.videoWidth, v.videoHeight]);
             void sampleContentBoxMulti(v, 0, Math.min(d, TRIM_DEFAULT_SEC)).then(setContentBox);
+            const pf = pendingFileRef.current;
+            if (pf) { pendingFileRef.current = null;
+              try { const c = document.createElement('canvas'); c.width = 160;
+                c.height = Math.max(2, Math.round(160 * v.videoHeight / Math.max(1, v.videoWidth)));
+                c.getContext('2d')!.drawImage(v, 0, 0, c.width, c.height);
+                void saveRecent({ id: `${pf.name}-${pf.size}-${pf.lastModified}`, name: pf.name,
+                  duration: d, thumb: c.toDataURL('image/jpeg', 0.7), at: Date.now(), blob: pf })
+                  .then(() => listRecent().then(setRecent));
+              } catch { /* history is best-effort */ } }
           }} />
         <canvas ref={overlayRef} className="overlay" />
         {!result && (
@@ -352,6 +372,19 @@ export default function App() {
               applyStart(sc.start + ((e.clientX - sc.x) / w) * scrubSecondsPerWidth(duration), sc.width); }}
             onPointerUp={() => { scrubRef.current = null; }} onPointerCancel={() => { scrubRef.current = null; }} />)}
       </div>
+{result && tab === 'phases' && skeletonOn && (() => {
+        const fr = result.frames.filter((f) => f.pose && !f.excluded);
+        if (!fr.length) return null;
+        let frame = fr[0]; for (const f of fr) if (Math.abs(f.t - curTime) < Math.abs(frame.t - curTime)) frame = f;
+        const idxs = settings.handedness === 'right' ? [14, 16, 2, 5] : [13, 15, 2, 5];
+        return idxs.map((i) => { const o = dotAdj[i] ?? {x:0,y:0}; const lm = frame.pose![i];
+          return <span key={i} className="dotHandle" style={{ left: `${(lm.x+o.x)*100}%`, top: `${(lm.y+o.y)*100}%` }}
+            onPointerDown={(e) => { setDotDrag(i); (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); }}
+            onPointerMove={(e) => { if (dotDrag !== i) return;
+              const r = (e.currentTarget.parentElement as HTMLElement).getBoundingClientRect();
+              setDotAdj((d) => ({ ...d, [i]: { x: (e.clientX - r.left) / r.width - lm.x, y: (e.clientY - r.top) / r.height - lm.y } })); }}
+            onPointerUp={() => setDotDrag(null)} onPointerCancel={() => setDotDrag(null)} />; });
+      })()}
       {result && (
         <div className="chipRow">
           <button className={`chip${zoomRoi ? ' on' : ''}`} onClick={() => setZoomRoi(!zoomRoi)}>{zoomRoi ? '枠内拡大' : '全体'}</button>
@@ -359,14 +392,19 @@ export default function App() {
         </div>)}
     </div>
   );
-  const endStage = stageGeometry(contentBox);
-  const endAspect = cropAspect(contentBox, videoSize[0], videoSize[1]);
 
   return (
     <main className="app">
       <header><h1>DARTS FORM CHECK</h1><p>動画は端末内でのみ解析され、外部送信されません。</p></header>
 
-      {(!result || settingsOpen) && (
+      {videoUrl && !result && !chipOpen && (
+        <button className="chipBar" onClick={() => setChipOpen(true)}>
+          <span>{settings.handedness === 'right' ? '右利き' : '左利き'}</span>
+          <span>{settings.videoKind === 'dartslive' ? 'DARTSLIVE' : '通常撮影'}</span>
+          <span>{settings.angleChoice === 'auto' ? '自動判定' : ANGLE_LABELS[settings.angleChoice]}</span>
+          <span className="chipName">{videoName}</span><span>設定 ▾</span>
+        </button>)}
+      {(!videoUrl || chipOpen) && !result && (
       <section className="card">
         <div className="row">
           <label>利き手<select value={settings.handedness} onChange={(e) => setSettings({ ...settings, handedness: e.target.value as Settings['handedness'] })}>
@@ -376,55 +414,60 @@ export default function App() {
           <label>カメラアングル<select value={settings.angleChoice} onChange={(e) => setSettings({ ...settings, angleChoice: e.target.value as Settings['angleChoice'] })}>
               <option value="auto">自動判定</option><option value="front">正面</option>
               <option value="side">横</option><option value="back">背面</option></select></label>
+          {videoUrl && <button onClick={() => setChipOpen(false)}>閉じる</button>}
         </div>
         <label className="upload">動画を選択
           <input type="file" accept="video/*" onChange={(e) => e.target.files?.[0] && onFile(e.target.files[0])} /></label>
         <p className="hint">ドライブの動画：選択画面の「⋮」→「参照」→「ドライブ」</p>
+        {recent.length > 0 && (<div className="recentList"><h2>最近の動画</h2>
+          {recent.map((r) => (
+            <div key={r.id} className="recentItem">
+              <button className="recentMain" onClick={() => { void getRecent(r.id).then((v) => {
+                if (v) onFile(new File([v.blob], v.name, { type: v.blob.type })); }); }}>
+                {r.thumb && <img src={r.thumb} alt="" />}
+                <span className="recentName">{r.name}</span><span>{r.duration.toFixed(0)}s</span>
+              </button>
+              <button aria-label="削除" onClick={() => { void deleteRecent(r.id).then(() => listRecent().then(setRecent)); }}>×</button>
+            </div>))}
+        </div>)}
         {error && <p className="error">{error}</p>}
       </section>)}
 
       {videoUrl && !result && (
-        <section className="card">
-          <div className="dualPreview">
-            <div><div className="previewLabel">開始 START <span>{trim[0].toFixed(1)}s</span></div>{player}</div>
-            <div><div className="previewLabel">終了 END <span>{trim[1].toFixed(1)}s</span></div>
-              <div className="playerWrap" style={{ aspectRatio: `${endAspect}` }}>
-                <div className="zoomStage" style={{ width: `${endStage.widthPct}%`, height: `${endStage.heightPct}%`,
-                  left: `${endStage.leftPct}%`, top: `${endStage.topPct}%` }}>
-                  <video ref={endVideoRef} src={videoUrl} playsInline muted preload="metadata"
-                    onLoadedMetadata={(e) => { e.currentTarget.currentTime = trim[1]; }} />
-                </div>
-              </div>
+        <section className="card panelCard">
+          {player}
+          <div className="ctlGrid">
+            <div className="ctlRow1">
+              <button aria-label={playing ? '一時停止' : '再生'} onClick={() => { const v = videoRef.current; if (!v) return; if (!v.paused) v.pause(); else void v.play().catch(()=>{}); }}>
+                {playing
+                  ? <svg width="14" height="14" viewBox="0 0 16 16"><rect x="2.5" y="2" width="4" height="12" rx="1" fill="#2DD4BF"/><rect x="9.5" y="2" width="4" height="12" rx="1" fill="#2DD4BF"/></svg>
+                  : <svg width="14" height="14" viewBox="0 0 16 16"><path d="M4 2.5v11l9-5.5z" fill="#2DD4BF"/></svg>}
+              </button>
+              <button onClick={() => { const v = videoRef.current; if (v) { v.pause(); v.currentTime = Math.max(0, v.currentTime - 0.033); } }}>-1f</button>
+              <button onClick={() => { const v = videoRef.current; if (v) { v.pause(); v.currentTime = Math.min(duration, v.currentTime + 0.033); } }}>+1f</button>
+              <span className="curTime">{curTime.toFixed(1)}s</span>
+              <button className={zoom2 ? 'active' : ''} onClick={() => setZoom2(!zoom2)}>{zoom2 ? '2x' : '1x'}</button>
             </div>
+            <input className="seekBar" type="range" min={0} max={Math.max(duration, 0.1)} step={0.05} value={curTime}
+              style={{ background: duration ? `linear-gradient(90deg,#2b3644 ${(trim[0]/duration)*100}%,#2DD4BF ${(trim[0]/duration)*100}%,#2DD4BF ${(trim[1]/duration)*100}%,#2b3644 ${(trim[1]/duration)*100}%)` : undefined }}
+              onChange={(e) => { const v = videoRef.current; const t = +e.target.value; setCurTime(t); if (v) { v.pause(); v.currentTime = t; } }} />
+            <div className="ctlRow3">
+              <button onClick={() => { const v = videoRef.current; if (v) applyStart(v.currentTime); }}>開始 {trim[0].toFixed(1)}s</button>
+              <button onClick={() => { const v = videoRef.current; if (v) setTrim(adjustTrimEnd(trim[0], v.currentTime, duration)); }}>終了 {trim[1].toFixed(1)}s</button>
+            </div>
+            <div className="ctlRowRoi">
+              <label>ROI<select value={settings.roiPresetId}
+                  onChange={(e) => { setSettings({ ...settings, roiPresetId: e.target.value }); setManualRoi(null); }}>
+                  {ROI_PRESETS.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}</select></label>
+              <button onClick={() => setManualRoi(null)} disabled={!manualRoi}>枠リセット</button>
+            </div>
+            {progress == null
+              ? <button className="primary analyzeBtn" onClick={runAnalysis}>解析を実行（区間{(trim[1]-trim[0]).toFixed(1)}s）</button>
+              : <div className="row"><progress value={progress} max={100} /><span>{progress}%</span>
+                <button onClick={() => { cancelRef.current.cancelled = true; }}>キャンセル</button></div>}
           </div>
-          <p className="hint">開始画面：枠外スワイプで開始時刻（終了も連動）／枠内は枠調整</p>
-          <div className="row">
-            <button onClick={() => { const v = videoRef.current; if (!v) return; if (!v.paused) v.pause(); else void v.play().catch(()=>{}); }}>{playing ? '一時停止' : '再生'}</button>
-            <button onClick={() => { const v = videoRef.current; if (v) { v.pause(); v.currentTime = Math.max(0, v.currentTime - 0.033); } }}>−1コマ</button>
-            <button onClick={() => { const v = videoRef.current; if (v) { v.pause(); v.currentTime = Math.min(duration, v.currentTime + 0.033); } }}>+1コマ</button>
-            <button onClick={() => { const v = videoRef.current; if (v) applyStart(v.currentTime); }}>ここを開始に設定</button>
-            <button onClick={() => { const v = videoRef.current; if (v) setTrim(adjustTrimEnd(trim[0], v.currentTime, duration)); }}>ここを終了に設定</button>
-          </div>
-          <p className="hint">再生して止めた位置で「ここを開始に設定」→さらに再生して「ここを終了に設定」（区間2〜15秒）</p>
-          {duration > 15 && (
-            <div className="trim">
-              <label>開始 {trim[0].toFixed(1)}s<input type="range" min={0} max={duration} step={0.1} value={trim[0]}
-                  onChange={(e) => applyStart(+e.target.value)} /></label>
-              <label>終了 {trim[1].toFixed(1)}s（区間 {(trim[1] - trim[0]).toFixed(1)}s）<input type="range" min={0} max={duration} step={0.1} value={trim[1]}
-                  onChange={(e) => setTrim(adjustTrimEnd(trim[0], +e.target.value, duration))} /></label>
-            </div>)}
-          <div className="row">
-            <label>解析範囲（ROI）<select value={settings.roiPresetId}
-                onChange={(e) => { setSettings({ ...settings, roiPresetId: e.target.value }); setManualRoi(null); }}>
-                {ROI_PRESETS.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}</select></label>
-            <button onClick={() => setManualRoi(null)} disabled={!manualRoi}>枠をリセット</button>
-          </div>
-          <div className="stickyBar">
-          {progress == null
-            ? <button className="primary" onClick={runAnalysis}>解析する</button>
-            : <div className="row"><progress value={progress} max={100} /><span>{progress}%</span>
-              <button onClick={() => { cancelRef.current.cancelled = true; }}>キャンセル</button></div>}
-          </div>
+          <p className="hint">枠外スワイプ：開始時刻（終了も連動）／枠内：枠調整／再生して止めた位置で開始・終了ボタン</p>
+          {error && <p className="error">{error}</p>}
         </section>)}
 
       {videoUrl && result && settingsOpen && (
@@ -447,6 +490,10 @@ export default function App() {
       {result && (
         <>
         <div className="stickyViewer">
+          <div className="viewerTop">
+            <span>区間 {trim[0].toFixed(1)}s〜{trim[1].toFixed(1)}s</span>
+            <button onClick={() => { setResult(null); setSettingsOpen(true); setChipOpen(false); }}>区間変更</button>
+          </div>
           {player}
           <div className="controlBar">
             <button aria-label={playing ? '一時停止' : '再生'} onClick={togglePlay}>
@@ -499,7 +546,13 @@ export default function App() {
               </tbody></table>)}
           </>)}
 
-          {tab === 'phases' && (
+          {tab === 'phases' && (<>
+            <p className="hint">再生・コマ送りで止めたフレームを1タップ確定。肘・手首・両目のドットはドラッグ微調整可。</p>
+            <div className="assignRow">
+              {([['setup','構え'],['takeback','最深点'],['release','リリース'],['follow','フォロー']] as [keyof PhaseTimes,string][]).map(([key,label]) => (
+                <button key={key} className={activePhase === key ? 'active' : ''}
+                  onClick={() => { setActivePhase(key); adjustPhase(key, 'current'); }}>{label}にする</button>))}
+            </div>
             <div className="snapGrid">
               {PHASE_LABELS.map(([key, label]) => (
                 <figure key={key} className={activePhase === key ? 'activePhase' : ''}>
@@ -508,7 +561,7 @@ export default function App() {
                   </button>
                   <figcaption>{label} {(result.phases[key] as number).toFixed(2)}s</figcaption>
                 </figure>))}
-            </div>)}
+            </div></>)}
 
           {tab === 'adjust' && (<>
             {needAngleChoice && <p className="warn">アングルの確信度が低めです。撮影方向を選んでください。</p>}

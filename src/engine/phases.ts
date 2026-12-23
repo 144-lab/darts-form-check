@@ -4,6 +4,7 @@ import { POSE, type CameraAngle, type FrameSample, type Handedness, type PhaseTi
 interface Sig {
   t: number; wristY: number; wristSpeed: number; elbowAngle: number;
   wristFaceDist: number; raised: boolean; torso: number;
+  wristZ: number; forearmRatio: number; extension: number; depthScore: number;
 }
 
 function signals(frames: FrameSample[], handedness: Handedness): Sig[] {
@@ -12,7 +13,7 @@ function signals(frames: FrameSample[], handedness: Handedness): Sig[] {
   const sIdx = handedness === 'right' ? POSE.rightShoulder : POSE.leftShoulder;
   const hIdx = handedness === 'right' ? POSE.rightHip : POSE.leftHip;
   const raw: { t: number; x: number; y: number }[] = [];
-  const base: Omit<Sig, 'wristSpeed'>[] = [];
+  const base: Omit<Sig, 'wristSpeed'|'extension'|'depthScore'>[] = [];
   for (const f of frames) {
     if (!f.pose || f.excluded) continue;
     const w = f.pose[wIdx], s = f.pose[sIdx], h = f.pose[hIdx];
@@ -20,8 +21,12 @@ function signals(frames: FrameSample[], handedness: Handedness): Sig[] {
     // differently-scaled videos (raw normalized coords compress motion).
     const torso = Math.max(0.03, Math.hypot(s.x - h.x, s.y - h.y));
     raw.push({ t: f.t, x: w.x, y: w.y });
+    const e = f.pose[eIdx];
+    const upper = Math.max(0.01, Math.hypot(e.x - s.x, e.y - s.y));
+    const fore = Math.hypot(w.x - e.x, w.y - e.y);
     base.push({
       t: f.t, wristY: w.y, torso,
+      wristZ: w.z ?? 0, forearmRatio: fore / upper,
       elbowAngle: jointAngleDeg(s, f.pose[eIdx], w),
       wristFaceDist: dist(w, f.pose[POSE.nose]) / torso,
       // Throwing wrist up around shoulder/face height. Preparation
@@ -43,7 +48,15 @@ function signals(frames: FrameSample[], handedness: Handedness): Sig[] {
     const speed = b.t > a.t
       ? Math.hypot(b.x - a.x, b.y - a.y) / (b.t - a.t) / s.torso
       : 0;
-    return { ...s, wristSpeed: speed };
+    const pa = base[Math.max(0, i - 2)], pb = base[Math.min(base.length - 1, i + 2)];
+    const dt = Math.max(0.01, pb.t - pa.t);
+    // Front view: throw is mostly depth. Elbow extension rate, forearm
+    // apparent-length growth and wrist z moving toward camera (z drops)
+    // reveal release even when 2D wrist travel is tiny.
+    const extension = Math.max(0, (pb.elbowAngle - pa.elbowAngle) / dt) / 180
+      + Math.max(0, (pb.forearmRatio - pa.forearmRatio) / dt)
+      + Math.max(0, (pa.wristZ - pb.wristZ) / dt);
+    return { ...s, wristSpeed: speed, extension, depthScore: speed + extension * 1.5 };
   });
 }
 
@@ -54,9 +67,13 @@ function raisedSegments(sig: Sig[]): { a: number; b: number; score: number }[] {
   const flush = () => {
     if (a < 0) return;
     const slice = sig.slice(a, lastRaised + 1);
-    const travel = slice.reduce((sum, s) => sum + s.wristSpeed, 0);
-    const peak = Math.max(...slice.map((s) => s.wristSpeed));
-    segs.push({ a, b: lastRaised, score: peak + travel * 0.05 });
+    const travel = slice.reduce((sum, s) => sum + s.depthScore, 0);
+    const peak = Math.max(...slice.map((s) => s.depthScore));
+    const elbowRange = Math.max(...slice.map((s) => s.elbowAngle)) - Math.min(...slice.map((s) => s.elbowAngle));
+    const foreRange = Math.max(...slice.map((s) => s.forearmRatio)) - Math.min(...slice.map((s) => s.forearmRatio));
+    // Setup micro-motion: tiny elbow/forearm change -> heavily penalized.
+    const motionGate = Math.min(1, elbowRange / 35 + foreRange / 0.35);
+    segs.push({ a, b: lastRaised, score: (peak + travel * 0.05) * (0.15 + 0.85 * motionGate) });
     a = -1;
   };
   sig.forEach((s, i) => {
@@ -85,9 +102,10 @@ export function detectPhases(
   let releaseIdx = -1;
   for (let i = lo; i <= hi; i++) {
     if (seg && sig[i].t - sig[lo].t < 0.2 && sig[hi].t - sig[lo].t > 0.6) continue;
-    if (releaseIdx < 0 || sig[i].wristSpeed >= sig[releaseIdx].wristSpeed) releaseIdx = i;
+    const sc=(j:number)=>angle==='side'?sig[j].wristSpeed:sig[j].depthScore;
+    if (releaseIdx < 0 || sc(i) >= sc(releaseIdx)) releaseIdx = i;
   }
-  const peakSpeed = sig[releaseIdx].wristSpeed;
+  const peakSpeed = angle==='side'?sig[releaseIdx].wristSpeed:sig[releaseIdx].depthScore;
 
   // Takeback: 0.08–1.2s before release; side = min elbow angle,
   // front/back = wrist closest to face.
@@ -96,7 +114,7 @@ export function detectPhases(
   for (let i = lo; i < releaseIdx; i++) {
     const dt = sig[releaseIdx].t - sig[i].t;
     if (dt < 0.08 || dt > 1.2) continue;
-    const v = angle === 'side' ? sig[i].elbowAngle : sig[i].wristFaceDist;
+    const v = angle === 'side' ? sig[i].elbowAngle : sig[i].elbowAngle + sig[i].forearmRatio * 60 + sig[i].wristFaceDist * 20;
     if (v < best) { best = v; takebackIdx = i; }
   }
   if (takebackIdx === releaseIdx) takebackIdx = Math.max(lo, releaseIdx - 1);
@@ -118,7 +136,8 @@ export function detectPhases(
   for (let i = releaseIdx + 1; i < sig.length; i++) {
     const dt = sig[i].t - sig[releaseIdx].t;
     if (dt > 1.5) break;
-    if (dt >= 0.15 && sig[i].elbowAngle > bestElbow) { bestElbow = sig[i].elbowAngle; followIdx = i; }
+    const ext = sig[i].elbowAngle + sig[i].forearmRatio * 40 - sig[i].wristZ * 30;
+    if (dt >= 0.15 && ext > bestElbow) { bestElbow = ext; followIdx = i; }
   }
   if (sig[followIdx].t - sig[releaseIdx].t < 0.15 && followIdx < sig.length - 1) {
     followIdx = Math.min(sig.length - 1, followIdx + 1);
@@ -128,6 +147,8 @@ export function detectPhases(
   if (!seg) confidence -= 0.35;
   if (peakSpeed < 1.2) confidence -= 0.3;
   if (sig[followIdx].t - sig[setupIdx].t < 0.5) confidence -= 0.25;
+  const elbowSpan = Math.max(...sig.slice(lo, hi + 1).map((s) => s.elbowAngle)) - Math.min(...sig.slice(lo, hi + 1).map((s) => s.elbowAngle));
+  if (angle !== 'side' && elbowSpan < 18) confidence -= 0.3;
   return {
     setup: sig[setupIdx].t, takeback: sig[takebackIdx].t,
     release: sig[releaseIdx].t, follow: sig[followIdx].t,

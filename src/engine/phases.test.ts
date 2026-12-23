@@ -37,3 +37,32 @@ describe('preparation is not a throw', () => {
     expect(p.release).toBeLessThan(p.follow);
   });
 });
+
+describe('front depth throw vs setup micro-motion', () => {
+  it('raised setup micro-motion (0.57s) is not chosen over later depth throw', () => {
+    const frames: FrameSample[] = [];
+    // Raised but still setup 12.20-12.77s: tiny jitter, elbow folded constant.
+    for (let i = 0; i < 8; i++) frames.push(makeFrame(12.2 + i * 0.08, {
+      [POSE.rightWrist]: { x: 0.53 + (i % 2 ? 0.004 : -0.004), y: 0.25, z: 0 },
+      [POSE.rightElbow]: { x: 0.66, y: 0.42 },
+    }));
+    // Gap hands down, then real front throw: elbow extends, forearm
+    // apparent length grows, wrist z moves toward camera.
+    for (let i = 0; i < 6; i++) frames.push(makeFrame(13 + i * 0.1, {
+      [POSE.rightWrist]: { x: 0.5, y: 0.62 }, [POSE.rightElbow]: { x: 0.6, y: 0.55 },
+    }));
+    for (let i = 0; i < 24; i++) {
+      const u = i / 23;
+      const ext = u < 0.4 ? 0 : (u - 0.4) / 0.6; // extension phase
+      frames.push(makeFrame(14 + i / 12, {
+        [POSE.rightWrist]: { x: 0.53 + 0.03 * ext, y: 0.25 - 0.02 * ext, z: -0.35 * ext },
+        [POSE.rightElbow]: { x: 0.66 - 0.06 * ext, y: 0.42 - 0.1 * ext },
+      }));
+    }
+    const p = detectPhases(frames, 'right', 'front');
+    expect(p.setup).toBeGreaterThan(13.5);
+    expect(p.follow - p.setup).toBeGreaterThan(0.5);
+    expect(p.setup).toBeLessThan(p.takeback);
+    expect(p.release).toBeLessThanOrEqual(p.follow);
+  });
+});
