@@ -5,6 +5,7 @@ import { estimateRoll } from '../engine/cameraRoll';
 import { ROI_PRESETS, resizeRoi, roiInVideoSpace, type Roi, type RoiHandle } from '../engine/roi';
 import type { CameraAngle, DisplayMode, FrameSample, PhaseTimes } from '../engine/types';
 import { sampleContentBoxMulti, scanVideo } from '../inference/scan';
+import { adjustTrimEnd, scrubSecondsPerWidth, slideTrim, TRIM_DEFAULT_SEC } from '../engine/trim';
 import { appendHistory, loadSettings, saveSettings, type Settings } from '../storage/store';
 
 const PHASE_LABELS: [keyof PhaseTimes, string][] = [
@@ -41,6 +42,8 @@ export default function App() {
   const overlayRef = useRef<HTMLCanvasElement>(null);
   const cancelRef = useRef({ cancelled: false });
   const dragRef = useRef<{ x: number; y: number; handle: RoiHandle | 'move' } | null>(null);
+  const [editMode, setEditMode] = useState<'time' | 'frame'>('time');
+  const scrubRef = useRef<{ x: number; start: number; width: number } | null>(null);
   const [contentBox, setContentBox] = useState<Roi>({ x0: 0, y0: 0, x1: 1, y1: 1 });
   const [videoSize, setVideoSize] = useState<[number, number]>([16, 9]);
 
@@ -218,6 +221,15 @@ export default function App() {
   // detected content rect so portrait letterboxed videos get a strip-sized box.
   const roiBox = manualRoi ?? roiInVideoSpace(presetRoi, contentBox);
 
+  const seekPreview = (t: number) => {
+    const v = videoRef.current;
+    if (v && Math.abs(v.currentTime - t) > 0.03) v.currentTime = t;
+  };
+  const applyStart = (start: number, width = trim[1] - trim[0]) => {
+    const next = slideTrim(start, width, duration);
+    setTrim(next); seekPreview(next[0]);
+  };
+
   return (
     <main className="app">
       <header><h1>DARTS FORM CHECK</h1><p>動画は端末内でのみ解析され、外部送信されません。</p></header>
@@ -248,21 +260,30 @@ export default function App() {
 
       {videoUrl && (
         <section className="card">
+          {!result && (
+            <div className="row modeToggle" role="tablist" aria-label="操作モード">
+              <button className={editMode === 'time' ? 'active' : ''} onClick={() => setEditMode('time')}>時刻合わせ</button>
+              <button className={editMode === 'frame' ? 'active' : ''} onClick={() => setEditMode('frame')}>枠調整</button>
+              <span className="hint">{editMode === 'time'
+                ? '画面を左右にスワイプして開始時刻を合わせてください'
+                : 'オレンジ枠をドラッグ／取っ手で調整してください'}</span>
+            </div>
+          )}
           <div className="playerWrap" style={{ aspectRatio: `${videoSize[0]} / ${videoSize[1]}`,
               width: `min(100%, calc(55vh * ${videoSize[0] / videoSize[1]}))` }}>
-            <video ref={videoRef} src={videoUrl} playsInline muted preload="metadata" controls
+            <video ref={videoRef} src={videoUrl} playsInline muted preload="metadata" controls={editMode === 'frame' || !!result}
               onLoadedMetadata={(e) => {
                 const v = e.currentTarget;
                 const d = v.duration;
                 setDuration(d);
-                setTrim([0, Math.min(d, 15)]);
+                setTrim([0, Math.min(d, TRIM_DEFAULT_SEC)]); setEditMode('time');
                 if (v.videoWidth) setVideoSize([v.videoWidth, v.videoHeight]);
-                void sampleContentBoxMulti(v, 0, Math.min(d, 15)).then(setContentBox);
+                void sampleContentBoxMulti(v, 0, Math.min(d, TRIM_DEFAULT_SEC)).then(setContentBox);
               }} />
             <canvas ref={overlayRef} className="overlay" />
             {!result && (
               <div className="roiBox"
-                style={{
+                style={{ pointerEvents: editMode === 'frame' ? 'auto' : 'none',
                   left: `${roiBox.x0 * 100}%`, top: `${roiBox.y0 * 100}%`,
                   width: `${(roiBox.x1 - roiBox.x0) * 100}%`, height: `${(roiBox.y1 - roiBox.y0) * 100}%`,
                 }}
@@ -296,17 +317,36 @@ export default function App() {
                 ))}
               </div>
             )}
+            {!result && editMode === 'time' && (
+              <div className="scrubLayer"
+                onPointerDown={(e) => {
+                  scrubRef.current = { x: e.clientX, start: trim[0], width: trim[1] - trim[0] };
+                  videoRef.current?.pause();
+                  (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+                }}
+                onPointerMove={(e) => {
+                  const sc = scrubRef.current; if (!sc) return;
+                  const w = (e.currentTarget as HTMLElement).getBoundingClientRect().width;
+                  const dt = ((e.clientX - sc.x) / w) * scrubSecondsPerWidth(duration);
+                  applyStart(sc.start + dt, sc.width);
+                }}
+                onPointerUp={() => { scrubRef.current = null; }}
+                onPointerCancel={() => { scrubRef.current = null; }}
+              >
+                <span className="scrubBadge">開始 {trim[0].toFixed(1)}s 〜 終了 {trim[1].toFixed(1)}s</span>
+              </div>
+            )}
           </div>
 
           {duration > 15 && (
             <div className="trim">
               <p>長尺動画です。1投分（5〜15秒）の区間を選んでください。区間外は解析しません。</p>
-              <label>開始 {trim[0].toFixed(1)}s
+              <label>開始 {trim[0].toFixed(1)}s（終了も区間幅を保って連動します）
                 <input type="range" min={0} max={duration} step={0.1} value={trim[0]}
-                  onChange={(e) => setTrim([Math.min(+e.target.value, trim[1] - 1), trim[1]])} /></label>
-              <label>終了 {trim[1].toFixed(1)}s
+                  onChange={(e) => applyStart(+e.target.value)} /></label>
+              <label>終了 {trim[1].toFixed(1)}s（区間幅 {(trim[1] - trim[0]).toFixed(1)}s／5〜15秒で微調整）
                 <input type="range" min={0} max={duration} step={0.1} value={trim[1]}
-                  onChange={(e) => setTrim([trim[0], Math.max(+e.target.value, trim[0] + 1)])} /></label>
+                  onChange={(e) => setTrim(adjustTrimEnd(trim[0], +e.target.value, duration))} /></label>
             </div>
           )}
           <div className="row">

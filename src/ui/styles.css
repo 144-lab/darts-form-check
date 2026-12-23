@@ -40,3 +40,8 @@ progress { flex: 1; height: 18px; }
 .handle-se { left: 100%; top: 100%; cursor: nwse-resize; } .handle-s { left: 50%; top: 100%; cursor: ns-resize; }
 .handle-sw { left: 0; top: 100%; cursor: nesw-resize; } .handle-w { left: 0; top: 50%; cursor: ew-resize; }
 .stickyBar { position: sticky; bottom: 0; padding: 10px 0 4px; background: #1a2129; z-index: 5; }
+.modeToggle button { padding: 10px 16px; font-weight: 700; }
+.scrubLayer { position: absolute; inset: 0; touch-action: none; cursor: ew-resize; z-index: 3; }
+.scrubBadge { position: absolute; left: 50%; bottom: 10px; transform: translateX(-50%);
+  background: rgba(0,0,0,.72); color: #ffb020; border: 1px solid #ffb020; border-radius: 999px;
+  padding: 4px 12px; font-size: 13px; font-weight: 700; white-space: nowrap; pointer-events: none; }
