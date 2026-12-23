@@ -20,10 +20,14 @@ export function detectBlackBars(colMean: number[], rowMean: number[], threshold 
     if (a >= arr.length) return [0, 1] as const;
     return [a / arr.length, (b + 1) / arr.length] as const;
   };
-  const [x0, x1] = span(colMean);
-  const [y0, y1] = span(rowMean);
-  // Guard: if bars would eat >60% treat as no bars (dark scene).
-  if (x1 - x0 < 0.4 || y1 - y0 < 0.4) return { x0: 0, y0: 0, x1: 1, y1: 1 };
+  let [x0, x1] = span(colMean);
+  let [y0, y1] = span(rowMean);
+  // Per-axis guard only: portrait letterboxed videos legitimately have a
+  // content strip <40% of frame height, so a tall black bar must not
+  // discard detection on the other axis (or itself). Only an implausibly
+  // thin strip (<12%) is treated as a dark scene on that axis.
+  if (x1 - x0 < 0.12) { x0 = 0; x1 = 1; }
+  if (y1 - y0 < 0.12) { y0 = 0; y1 = 1; }
   return { x0, y0, x1, y1 };
 }
 
@@ -82,4 +86,21 @@ export function isWalkBy(prev: Roi, cur: Roi, dtSec: number): boolean {
   const areaRatio = bboxArea(cur) / Math.max(1e-6, bboxArea(prev));
   const speed = dist(bboxCenter(prev), bboxCenter(cur)) / dtSec;
   return areaRatio > 1.9 || speed > 1.6;
+}
+
+export type RoiHandle = 'nw'|'n'|'ne'|'e'|'se'|'s'|'sw'|'w';
+/** Resize ROI by dragging a handle by (dx,dy) in normalized coords. */
+export function resizeRoi(roi: Roi, handle: RoiHandle, dx: number, dy: number, minSize = 0.08): Roi {
+  let { x0, y0, x1, y1 } = roi;
+  if (handle.includes('w')) x0 += dx;
+  if (handle.includes('e')) x1 += dx;
+  if (handle.includes('n')) y0 += dy;
+  if (handle.includes('s')) y1 += dy;
+  x0 = Math.max(0, Math.min(x0, 1 - minSize));
+  y0 = Math.max(0, Math.min(y0, 1 - minSize));
+  x1 = Math.min(1, Math.max(x1, minSize));
+  y1 = Math.min(1, Math.max(y1, minSize));
+  if (x1 - x0 < minSize) { if (handle.includes('w')) x0 = x1 - minSize; else x1 = x0 + minSize; }
+  if (y1 - y0 < minSize) { if (handle.includes('n')) y0 = y1 - minSize; else y1 = y0 + minSize; }
+  return { x0, y0, x1, y1 };
 }

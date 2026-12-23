@@ -11,8 +11,8 @@ button.active { border-color: #ffb020; color: #ffb020; }
 button.primary { background: #ffb020; color: #161006; font-weight: 700; width: 100%; padding: 12px; }
 .upload { display: block; margin-top: 10px; padding: 14px; border: 1.5px dashed #3a4a5d; border-radius: 10px; text-align: center; cursor: pointer; }
 .upload input { display: none; }
-.playerWrap { position: relative; background: #000; border-radius: 10px; overflow: hidden; }
-.playerWrap video { width: 100%; display: block; max-height: 62vh; }
+.playerWrap { position: relative; background: #000; border-radius: 10px; overflow: hidden; margin: 0 auto; }
+.playerWrap video { width: 100%; height: 100%; display: block; object-fit: contain; }
 .overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 .roiBox { position: absolute; border: 2px solid #ffb020; border-radius: 4px; touch-action: none; cursor: move; background: rgba(255,176,32,.08); }
 .trim label { display: flex; flex-direction: column; align-items: stretch; margin: 6px 0; }
@@ -31,3 +31,11 @@ input[type=range] { width: 100%; }
 .adjust .row span { min-width: 130px; }
 progress { flex: 1; height: 18px; }
 @media (max-width: 560px) { .snapGrid { grid-template-columns: repeat(2, 1fr); } }
+
+.roiHandle { position: absolute; width: 28px; height: 28px; margin: -14px; border-radius: 50%;
+  background: rgba(255,176,32,.9); border: 2px solid #161006; touch-action: none; }
+.handle-nw { left: 0; top: 0; cursor: nwse-resize; } .handle-n { left: 50%; top: 0; cursor: ns-resize; }
+.handle-ne { left: 100%; top: 0; cursor: nesw-resize; } .handle-e { left: 100%; top: 50%; cursor: ew-resize; }
+.handle-se { left: 100%; top: 100%; cursor: nwse-resize; } .handle-s { left: 50%; top: 100%; cursor: ns-resize; }
+.handle-sw { left: 0; top: 100%; cursor: nesw-resize; } .handle-w { left: 0; top: 50%; cursor: ew-resize; }
+.stickyBar { position: sticky; bottom: 0; padding: 10px 0 4px; background: #1a2129; z-index: 5; }

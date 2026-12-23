@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { detectBlackBars, inverseMapPoint, isBlackout, isPersonSwitch, pickForeground, roiInVideoSpace, ROI_PRESETS } from './roi';
+import { detectBlackBars, inverseMapPoint, isBlackout, isPersonSwitch, pickForeground, resizeRoi, roiInVideoSpace, ROI_PRESETS } from './roi';
 import { makePose } from './testutil';
 describe('roi', () => {
   it('presets match spec', () => {
@@ -15,6 +15,20 @@ describe('roi', () => {
     const p=inverseMapPoint({x:0,y:0}, roi);
     expect(p.x).toBeCloseTo(0.5); expect(p.y).toBeCloseTo(0);
     expect(inverseMapPoint({x:1,y:1},{x0:0.5,y0:0,x1:1,y1:0.82})).toEqual({x:1,y:0.82});
+  });
+  it('portrait letterbox: tall top/bottom bars kept, preset inside strip', () => {
+    const rows=[...Array(15).fill(0),...Array(10).fill(120),...Array(15).fill(0)];
+    const content=detectBlackBars(Array(20).fill(60), rows);
+    expect(content.y0).toBeCloseTo(0.375); expect(content.y1).toBeCloseTo(0.625);
+    const roi=roiInVideoSpace(ROI_PRESETS[0].roi, content);
+    expect(roi.x0).toBeCloseTo(0.5); expect(roi.y0).toBeCloseTo(0.375);
+    expect(roi.y1).toBeCloseTo(0.375+0.82*0.25);
+  });
+  it('resize handles clamp and keep min size', () => {
+    const r={x0:0.5,y0:0.4,x1:1,y1:0.6};
+    expect(resizeRoi(r,'w',-0.1,0).x0).toBeCloseTo(0.4);
+    expect(resizeRoi(r,'se',0.5,0.5)).toEqual({x0:0.5,y0:0.4,x1:1,y1:1});
+    const tiny=resizeRoi(r,'e',-0.49,0); expect(tiny.x1-tiny.x0).toBeCloseTo(0.08);
   });
   it('foreground lock picks larger centered person', () => {
     const big=makePose();

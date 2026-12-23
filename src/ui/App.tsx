@@ -2,9 +2,9 @@ import { useEffect, useRef, useState } from 'react';
 import { analyze, type AnalysisResult } from '../engine/analyze';
 import { detectAngle } from '../engine/angleDetect';
 import { estimateRoll } from '../engine/cameraRoll';
-import { ROI_PRESETS, type Roi } from '../engine/roi';
+import { ROI_PRESETS, resizeRoi, roiInVideoSpace, type Roi, type RoiHandle } from '../engine/roi';
 import type { CameraAngle, DisplayMode, FrameSample, PhaseTimes } from '../engine/types';
-import { scanVideo } from '../inference/scan';
+import { sampleContentBox, scanVideo } from '../inference/scan';
 import { appendHistory, loadSettings, saveSettings, type Settings } from '../storage/store';
 
 const PHASE_LABELS: [keyof PhaseTimes, string][] = [
@@ -40,7 +40,9 @@ export default function App() {
   const videoRef = useRef<HTMLVideoElement>(null);
   const overlayRef = useRef<HTMLCanvasElement>(null);
   const cancelRef = useRef({ cancelled: false });
-  const dragRef = useRef<{ x: number; y: number } | null>(null);
+  const dragRef = useRef<{ x: number; y: number; handle: RoiHandle | 'move' } | null>(null);
+  const [contentBox, setContentBox] = useState<Roi>({ x0: 0, y0: 0, x1: 1, y1: 1 });
+  const [videoSize, setVideoSize] = useState<[number, number]>([16, 9]);
 
   useEffect(() => { saveSettings(settings); }, [settings]);
   useEffect(() => () => { if (videoUrl) URL.revokeObjectURL(videoUrl); }, [videoUrl]);
@@ -93,7 +95,8 @@ export default function App() {
     }
     if (videoUrl) URL.revokeObjectURL(videoUrl);
     setVideoUrl(URL.createObjectURL(file));
-    setResult(null); setFrames([]); setManualPhases(null); setSnapshots({});
+    setResult(null); setFrames([]); setManualPhases(null); setSnapshots({}); setManualRoi(null);
+    setContentBox({ x0: 0, y0: 0, x1: 1, y1: 1 });
   };
 
   const runAnalysis = async () => {
@@ -210,7 +213,10 @@ export default function App() {
     if (videoRef.current) videoRef.current.currentTime = next[key] as number;
   };
 
-  const roiBox = manualRoi ?? (ROI_PRESETS.find((p) => p.id === settings.roiPresetId)?.roi ?? ROI_PRESETS[0].roi);
+  const presetRoi = ROI_PRESETS.find((p) => p.id === settings.roiPresetId)?.roi ?? ROI_PRESETS[0].roi;
+  // Presets are defined in black-bar-stripped space; display them inside the
+  // detected content rect so portrait letterboxed videos get a strip-sized box.
+  const roiBox = manualRoi ?? roiInVideoSpace(presetRoi, contentBox);
 
   return (
     <main className="app">
@@ -241,12 +247,18 @@ export default function App() {
 
       {videoUrl && (
         <section className="card">
-          <div className="playerWrap">
+          <div className="playerWrap" style={{ aspectRatio: `${videoSize[0]} / ${videoSize[1]}`,
+              width: `min(100%, calc(62vh * ${videoSize[0] / videoSize[1]}))` }}>
             <video ref={videoRef} src={videoUrl} playsInline muted preload="metadata" controls
               onLoadedMetadata={(e) => {
-                const d = e.currentTarget.duration;
+                const v = e.currentTarget;
+                const d = v.duration;
                 setDuration(d);
                 setTrim([0, Math.min(d, 15)]);
+                if (v.videoWidth) setVideoSize([v.videoWidth, v.videoHeight]);
+                const seekSample = () => setContentBox(sampleContentBox(v));
+                v.addEventListener('seeked', seekSample, { once: true });
+                try { v.currentTime = Math.min(0.5, Math.max(0, d / 10)); } catch { seekSample(); }
               }} />
             <canvas ref={overlayRef} className="overlay" />
             {!result && (
@@ -255,21 +267,35 @@ export default function App() {
                   left: `${roiBox.x0 * 100}%`, top: `${roiBox.y0 * 100}%`,
                   width: `${(roiBox.x1 - roiBox.x0) * 100}%`, height: `${(roiBox.y1 - roiBox.y0) * 100}%`,
                 }}
-                onPointerDown={(e) => { dragRef.current = { x: e.clientX, y: e.clientY }; (e.target as HTMLElement).setPointerCapture(e.pointerId); }}
+                onPointerDown={(e) => {
+                  const handle = (e.target as HTMLElement).dataset.handle as RoiHandle | undefined;
+                  dragRef.current = { x: e.clientX, y: e.clientY, handle: handle ?? 'move' };
+                  (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+                }}
                 onPointerMove={(e) => {
                   if (!dragRef.current) return;
                   const parent = (e.currentTarget.parentElement as HTMLElement).getBoundingClientRect();
                   const dx = (e.clientX - dragRef.current.x) / parent.width;
                   const dy = (e.clientY - dragRef.current.y) / parent.height;
-                  dragRef.current = { x: e.clientX, y: e.clientY };
+                  const handle = dragRef.current.handle;
+                  dragRef.current = { x: e.clientX, y: e.clientY, handle };
                   const cur = manualRoi ?? roiBox;
-                  const w = cur.x1 - cur.x0, h = cur.y1 - cur.y0;
-                  const x0 = Math.max(0, Math.min(1 - w, cur.x0 + dx));
-                  const y0 = Math.max(0, Math.min(1 - h, cur.y0 + dy));
-                  setManualRoi({ x0, y0, x1: x0 + w, y1: y0 + h });
+                  if (handle === 'move') {
+                    const w = cur.x1 - cur.x0, h = cur.y1 - cur.y0;
+                    const x0 = Math.max(0, Math.min(1 - w, cur.x0 + dx));
+                    const y0 = Math.max(0, Math.min(1 - h, cur.y0 + dy));
+                    setManualRoi({ x0, y0, x1: x0 + w, y1: y0 + h });
+                  } else {
+                    setManualRoi(resizeRoi(cur, handle, dx, dy));
+                  }
                 }}
                 onPointerUp={() => { dragRef.current = null; }}
-              />
+                onPointerCancel={() => { dragRef.current = null; }}
+              >
+                {(['nw','n','ne','e','se','s','sw','w'] as RoiHandle[]).map((h) => (
+                  <span key={h} className={`roiHandle handle-${h}`} data-handle={h} />
+                ))}
+              </div>
             )}
           </div>
 
@@ -292,11 +318,13 @@ export default function App() {
               </select></label>
             {manualRoi && <button onClick={() => setManualRoi(null)}>枠をプリセットに戻す</button>}
           </div>
-          <p className="hint">オレンジ枠はドラッグで移動できます（手動調整）。</p>
+          <p className="hint">オレンジ枠はドラッグで移動、角・辺の丸い取っ手で大きさ変更できます。黒帯は自動で除外されます。</p>
+          <div className="stickyBar">
           {progress == null
             ? <button className="primary" onClick={runAnalysis}>解析する</button>
             : <div className="row"><progress value={progress} max={100} /><span>{progress}%</span>
               <button onClick={() => { cancelRef.current.cancelled = true; }}>キャンセル</button></div>}
+          </div>
         </section>
       )}
 

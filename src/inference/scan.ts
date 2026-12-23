@@ -52,9 +52,22 @@ function luminanceStats(ctx: CanvasRenderingContext2D | OffscreenCanvasRendering
   }
   const mean = sum / Math.max(1, n);
   const variance = sumSq / Math.max(1, n) - mean * mean;
-  const colMean = col.map((v, x) => (x % step === 0 ? v / Math.ceil(h / step) : NaN))
-    .filter((v) => !Number.isNaN(v));
   const rowMean = row.map((v, y) => (y % step === 0 ? v / Math.ceil(w / step) : NaN))
+    .filter((v) => !Number.isNaN(v));
+  // Two-pass: column means diluted by tall top/bottom bars (portrait
+  // letterbox) can fall under threshold, so recompute them over content
+  // rows only.
+  const ySpan = detectBlackBars([255], rowMean);
+  const yStart = Math.floor(ySpan.y0 * h), yEnd = Math.max(yStart + step, Math.ceil(ySpan.y1 * h));
+  const colIn = new Array(w).fill(0); let rowsUsed = 0;
+  for (let y = yStart; y < yEnd; y += step) {
+    rowsUsed++;
+    for (let x = 0; x < w; x += step) {
+      const i = (y * w + x) * 4;
+      colIn[x] += 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+    }
+  }
+  const colMean = colIn.map((v, x) => (x % step === 0 ? v / Math.max(1, rowsUsed) : NaN))
     .filter((v) => !Number.isNaN(v));
   return { mean, variance, colMean, rowMean };
 }
@@ -137,4 +150,20 @@ export async function scanVideo(video: HTMLVideoElement, opts: ScanOptions): Pro
     canvas.width = 0; canvas.height = 0;
   }
   return { frames, contentBox, roi, delegate: engine.delegate, blackoutCount };
+}
+
+/** Sample one frame and return the non-black content rect (both axes). */
+export function sampleContentBox(video: HTMLVideoElement): Roi {
+  const full: Roi = { x0: 0, y0: 0, x1: 1, y1: 1 };
+  if (!video.videoWidth || !video.videoHeight) return full;
+  const sw = 160, sh = Math.max(2, Math.round((160 * video.videoHeight) / video.videoWidth));
+  const canvas = document.createElement('canvas');
+  canvas.width = sw; canvas.height = sh;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return full;
+  try {
+    ctx.drawImage(video, 0, 0, sw, sh);
+    const stats = luminanceStats(ctx, sw, sh);
+    return detectBlackBars(stats.colMean, stats.rowMean);
+  } catch { return full; } finally { canvas.width = 0; }
 }
