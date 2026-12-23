@@ -32,14 +32,14 @@ export async function createEngine(numPoses: number): Promise<InferenceEngine> {
   try {
     pose = await PoseLandmarker.createFromOptions(fileset, {
       baseOptions: { modelAssetPath: POSE_MODEL, delegate: 'GPU' },
-      runningMode: 'IMAGE', numPoses,
+      runningMode: 'VIDEO', numPoses,
       minPoseDetectionConfidence: 0.5, minPosePresenceConfidence: 0.5, minTrackingConfidence: 0.5,
     });
   } catch {
     delegate = 'CPU';
     pose = await PoseLandmarker.createFromOptions(fileset, {
       baseOptions: { modelAssetPath: POSE_MODEL, delegate: 'CPU' },
-      runningMode: 'IMAGE', numPoses,
+      runningMode: 'VIDEO', numPoses,
       minPoseDetectionConfidence: 0.5, minPosePresenceConfidence: 0.5, minTrackingConfidence: 0.5,
     });
   }
@@ -50,13 +50,13 @@ export async function createEngine(numPoses: number): Promise<InferenceEngine> {
       try {
         engine.face = await FaceLandmarker.createFromOptions(fileset, {
           baseOptions: { modelAssetPath: FACE_MODEL, delegate },
-          runningMode: 'IMAGE', numFaces: 1,
+          runningMode: 'VIDEO', numFaces: 1,
           minFaceDetectionConfidence: 0.5, minFacePresenceConfidence: 0.5, minTrackingConfidence: 0.5,
         });
       } catch {
         engine.face = await FaceLandmarker.createFromOptions(fileset, {
           baseOptions: { modelAssetPath: FACE_MODEL, delegate: 'CPU' },
-          runningMode: 'IMAGE', numFaces: 1,
+          runningMode: 'VIDEO', numFaces: 1,
         });
       }
     },
@@ -74,9 +74,9 @@ const FACE_EYE = { leftInner: 133, leftOuter: 33, rightInner: 362, rightOuter: 2
 
 export function detectPose(
   engine: InferenceEngine, canvas: HTMLCanvasElement | OffscreenCanvas,
-  roi: Roi, prevCenter: { x: number; y: number } | null,
+  roi: Roi, prevCenter: { x: number; y: number } | null, timestampMs = 0,
 ): Landmark[] | null {
-  const result = engine.pose.detect(canvas as never);
+  const result = engine.pose.detectForVideo(canvas as never, timestampMs);
   // Pick the foreground thrower in ROI-crop coordinates: scoring after
   // inverse-mapping biased toward full-frame center (0.5,0.45), which for
   // a right-half ROI favoured audience members over the actual player.
@@ -92,10 +92,10 @@ export function detectPose(
 
 export function detectEyes(
   engine: InferenceEngine, canvas: HTMLCanvasElement | OffscreenCanvas,
-  roi: Roi, cropWidthPx: number,
+  roi: Roi, cropWidthPx: number, timestampMs = 0,
 ): EyePoints | null {
   if (!engine.face) return null;
-  const result = engine.face.detect(canvas as never);
+  const result = engine.face.detectForVideo(canvas as never, timestampMs);
   const lm = result.faceLandmarks?.[0];
   if (!lm) return null;
   const mid = (a: number, b: number) => ({ x: (lm[a].x + lm[b].x) / 2, y: (lm[a].y + lm[b].y) / 2 });

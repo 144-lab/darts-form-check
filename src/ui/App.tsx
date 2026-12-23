@@ -205,7 +205,8 @@ export default function App() {
           y: lm.y + (after.pose![i].y - lm.y) * a,
         }));
       }
-      const bones: [number, number][] = [[11, 12], [11, 13], [13, 15], [12, 14], [14, 16], [11, 23], [12, 24], [23, 24], [23, 25], [25, 27], [24, 26], [26, 28]];
+      const throwBones: [number, number][] = settings.handedness === 'right' ? [[12, 14], [14, 16]] : [[11, 13], [13, 15]];
+      const bones: [number, number][] = [[11, 12], [11, 23], [12, 24], [23, 24], ...throwBones];
       ctx.strokeStyle = '#2DD4BF'; ctx.lineWidth = 2;
       for (const [a, b] of bones) {
         ctx.beginPath();
@@ -383,6 +384,14 @@ export default function App() {
             </div>
           </div>
           <p className="hint">開始画面：枠外スワイプで開始時刻（終了も連動）／枠内は枠調整</p>
+          <div className="row">
+            <button onClick={() => { const v = videoRef.current; if (!v) return; if (playing) v.pause(); else void v.play(); }}>{playing ? '一時停止' : '再生'}</button>
+            <button onClick={() => { const v = videoRef.current; if (v) { v.pause(); v.currentTime = Math.max(0, v.currentTime - 0.033); } }}>−1コマ</button>
+            <button onClick={() => { const v = videoRef.current; if (v) { v.pause(); v.currentTime = Math.min(duration, v.currentTime + 0.033); } }}>+1コマ</button>
+            <button onClick={() => { const v = videoRef.current; if (v) applyStart(v.currentTime); }}>ここを開始に設定</button>
+            <button onClick={() => { const v = videoRef.current; if (v) setTrim(adjustTrimEnd(trim[0], v.currentTime, duration)); }}>ここを終了に設定</button>
+          </div>
+          <p className="hint">再生して止めた位置で「ここを開始に設定」→さらに再生して「ここを終了に設定」（区間2〜15秒）</p>
           {duration > 15 && (
             <div className="trim">
               <label>開始 {trim[0].toFixed(1)}s<input type="range" min={0} max={duration} step={0.1} value={trim[0]}

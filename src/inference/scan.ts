@@ -4,6 +4,7 @@ import {
 } from '../engine/roi';
 import { POSE, type FrameSample } from '../engine/types';
 import { createEngine, detectEyes, detectPose } from './mediapipe';
+import { filterArmOutliers, padRoi } from '../engine/filter';
 
 export interface ScanOptions {
   startSec: number; endSec: number;
@@ -125,6 +126,8 @@ export async function scanVideo(video: HTMLVideoElement, opts: ScanOptions): Pro
     // blackout frames, so a dark first frame cannot poison the ROI.
     contentBox = await sampleContentBoxMulti(video, opts.startSec, opts.endSec);
     roi = opts.manualRoi ?? roiInVideoSpace(opts.roiPreset, contentBox);
+    const inferRoi = padRoi(roi, 0.15); // padding so tight upper-body crop stays stable
+    let tsMs = 0; // VIDEO mode needs strictly increasing timestamps; pass 2 revisits earlier times, so use a synthetic monotonic clock
     const runRange = async (a: number, b: number, rangeFps: number,
       progFrom: number, progTo: number): Promise<FrameSample[]> => {
     const out: FrameSample[] = [];
@@ -141,22 +144,23 @@ export async function scanVideo(video: HTMLVideoElement, opts: ScanOptions): Pro
       }
       const vw = video.videoWidth, vh = video.videoHeight;
       // Crop + downscale in one draw.
-      const cropW = (roi.x1 - roi.x0) * vw, cropH = (roi.y1 - roi.y0) * vh;
+      const cropW = (inferRoi.x1 - inferRoi.x0) * vw, cropH = (inferRoi.y1 - inferRoi.y0) * vh;
       // Upscale small crops (letterboxed strip) toward maxEdge: the lite
       // model loses the arm/eyes when the player is only ~150px tall.
       const scale = Math.min(2.5, maxEdge / Math.max(cropW, cropH));
       ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
       canvas.width = Math.max(2, Math.round(cropW * scale));
       canvas.height = Math.max(2, Math.round(cropH * scale));
-      ctx.drawImage(video, roi.x0 * vw, roi.y0 * vh, cropW, cropH, 0, 0, canvas.width, canvas.height);
+      ctx.drawImage(video, inferRoi.x0 * vw, inferRoi.y0 * vh, cropW, cropH, 0, 0, canvas.width, canvas.height);
       const stats = luminanceStats(ctx, canvas.width, canvas.height);
       if (isBlackout(stats.mean, stats.variance)) {
         blackoutCount++;
         out.push({ t, pose: null, excluded: true });
         continue;
       }
-      const pose = detectPose(engine, canvas, roi, prevCenter);
-      const eyes = opts.useFace ? detectEyes(engine, canvas, roi, canvas.width) : null;
+      tsMs += Math.round(1000 / rangeFps);
+      const pose = detectPose(engine, canvas, inferRoi, prevCenter, tsMs);
+      const eyes = opts.useFace ? detectEyes(engine, canvas, inferRoi, canvas.width, tsMs) : null;
       let excluded = false, personSwitch = false;
       if (pose) {
         const bbox = poseBbox(pose);
@@ -203,7 +207,7 @@ export async function scanVideo(video: HTMLVideoElement, opts: ScanOptions): Pro
     engine.close();
     canvas.width = 0; canvas.height = 0;
   }
-  return { frames, contentBox, roi, delegate: engine.delegate, blackoutCount };
+  return { frames: filterArmOutliers(frames), contentBox, roi, delegate: engine.delegate, blackoutCount };
 }
 
 /** Sample one frame and return the non-black content rect (both axes). */

@@ -1,10 +1,10 @@
-export const TRIM_MIN_SEC = 5;
+export const TRIM_MIN_SEC = 2;
 export const TRIM_MAX_SEC = 15;
-export const TRIM_DEFAULT_SEC = 10;
+export const TRIM_DEFAULT_SEC = 5;
 
 const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
 
-/** Interval width kept within 5–15s (or the whole video if shorter). */
+/** Interval width kept within 2–15s (or the whole video if shorter). */
 export function clampTrimWidth(width: number, duration: number): number {
   if (duration <= TRIM_MIN_SEC) return Math.max(0, duration);
   return clamp(width, TRIM_MIN_SEC, Math.min(TRIM_MAX_SEC, duration));
@@ -17,7 +17,7 @@ export function slideTrim(start: number, width: number, duration: number): [numb
   return [s, s + w];
 }
 
-/** Manual end adjustment: width stays within 5–15s and inside the video. */
+/** Manual end adjustment: width stays within 2–15s and inside the video. */
 export function adjustTrimEnd(start: number, end: number, duration: number): [number, number] {
   const maxEnd = Math.min(duration, start + TRIM_MAX_SEC);
   const minEnd = Math.min(maxEnd, start + Math.min(TRIM_MIN_SEC, duration));
