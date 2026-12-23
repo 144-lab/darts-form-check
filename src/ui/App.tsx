@@ -42,6 +42,9 @@ export default function App() {
   const [speed, setSpeed] = useState(1);
   const [activePhase, setActivePhase] = useState<string | null>(null);
   const [zoomRoi, setZoomRoi] = useState(true);
+  const [tab, setTab] = useState<'summary'|'phases'|'adjust'>('summary');
+  const [settingsOpen, setSettingsOpen] = useState(true);
+  const endVideoRef = useRef<HTMLVideoElement>(null);
   const playerRef = useRef<HTMLDivElement>(null);
   const showVideo = () => playerRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
   const [delegateNote, setDelegateNote] = useState('');
@@ -107,7 +110,7 @@ export default function App() {
     }
     if (videoUrl) URL.revokeObjectURL(videoUrl);
     setVideoUrl(URL.createObjectURL(file));
-    setResult(null); setFrames([]); setManualPhases(null); setSnapshots({}); setManualRoi(null);
+    setResult(null); setSettingsOpen(true); setFrames([]); setManualPhases(null); setSnapshots({}); setManualRoi(null);
     setContentBox({ x0: 0, y0: 0, x1: 1, y1: 1 });
   };
 
@@ -143,6 +146,7 @@ export default function App() {
       }
       setRollAuto(auto);
       recompute(scan.frames, ang, auto + rollManual, displayMode, null);
+      setSettingsOpen(false); setTab('summary');
       appendHistory({
         at: new Date().toISOString(), angle: ang, eyeRangeDeg: null,
         summary: `${ANGLE_LABELS[ang]}解析`,
@@ -244,265 +248,251 @@ export default function App() {
     const next = slideTrim(start, width, duration);
     setTrim(next); seekPreview(next[0]);
   };
+  useEffect(() => {
+    const v = endVideoRef.current;
+    if (v && !result && Math.abs(v.currentTime - trim[1]) > 0.05) v.currentTime = trim[1];
+  }, [trim, result, videoUrl]);
+
+  const seekPhase = (key: keyof PhaseTimes) => {
+    if (!result) return;
+    setActivePhase(key);
+    if (videoRef.current) { videoRef.current.pause(); videoRef.current.currentTime = result.phases[key] as number; }
+  };
+  const player = (
+    <div ref={playerRef} className={`playerWrap${result ? " resultMode" : ""}`} style={{ aspectRatio: `${viewAspect}`,
+        width: result ? `min(100%, calc(40vh * ${viewAspect}))` : '100%' }}>
+      <div className="zoomStage" style={{ width: `${stage.widthPct}%`, height: `${stage.heightPct}%`,
+        left: `${stage.leftPct}%`, top: `${stage.topPct}%` }}>
+        <video ref={videoRef} src={videoUrl ?? undefined} playsInline muted preload="metadata"
+          onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onLoadedMetadata={(e) => {
+            const v = e.currentTarget; if (result) return; const d = v.duration;
+            setDuration(d); setTrim([0, Math.min(d, TRIM_DEFAULT_SEC)]);
+            if (v.videoWidth) setVideoSize([v.videoWidth, v.videoHeight]);
+            void sampleContentBoxMulti(v, 0, Math.min(d, TRIM_DEFAULT_SEC)).then(setContentBox);
+          }} />
+        <canvas ref={overlayRef} className="overlay" />
+        {!result && (
+          <div className="roiBox" style={{ left: `${roiBox.x0 * 100}%`, top: `${roiBox.y0 * 100}%`,
+              width: `${(roiBox.x1 - roiBox.x0) * 100}%`, height: `${(roiBox.y1 - roiBox.y0) * 100}%` }}
+            onPointerDown={(e) => { const handle = (e.target as HTMLElement).dataset.handle as RoiHandle | undefined;
+              dragRef.current = { x: e.clientX, y: e.clientY, handle: handle ?? 'move' };
+              (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); }}
+            onPointerMove={(e) => { if (!dragRef.current) return;
+              const parent = (e.currentTarget.parentElement as HTMLElement).getBoundingClientRect();
+              const dx = (e.clientX - dragRef.current.x) / parent.width;
+              const dy = (e.clientY - dragRef.current.y) / parent.height;
+              const handle = dragRef.current.handle;
+              dragRef.current = { x: e.clientX, y: e.clientY, handle };
+              const cur = manualRoi ?? roiBox;
+              if (handle === 'move') { const w = cur.x1 - cur.x0, h = cur.y1 - cur.y0;
+                const x0 = Math.max(0, Math.min(1 - w, cur.x0 + dx));
+                const y0 = Math.max(0, Math.min(1 - h, cur.y0 + dy));
+                setManualRoi({ x0, y0, x1: x0 + w, y1: y0 + h });
+              } else setManualRoi(resizeRoi(cur, handle, dx, dy)); }}
+            onPointerUp={() => { dragRef.current = null; }} onPointerCancel={() => { dragRef.current = null; }}>
+            {(['nw','n','ne','e','se','s','sw','w'] as RoiHandle[]).map((h) => (
+              <span key={h} className={`roiHandle handle-${h}`} data-handle={h} />))}
+          </div>)}
+        {!result && (
+          <div className="scrubLayer"
+            onPointerDown={(e) => { scrubRef.current = { x: e.clientX, start: trim[0], width: trim[1] - trim[0] };
+              videoRef.current?.pause(); (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); }}
+            onPointerMove={(e) => { const sc = scrubRef.current; if (!sc) return;
+              const w = (e.currentTarget as HTMLElement).getBoundingClientRect().width;
+              applyStart(sc.start + ((e.clientX - sc.x) / w) * scrubSecondsPerWidth(duration), sc.width); }}
+            onPointerUp={() => { scrubRef.current = null; }} onPointerCancel={() => { scrubRef.current = null; }} />)}
+      </div>
+      {result && (
+        <div className="chipRow">
+          <button className={`chip${zoomRoi ? ' on' : ''}`} onClick={() => setZoomRoi(!zoomRoi)}>{zoomRoi ? '枠内拡大' : '全体'}</button>
+          <button className={`chip${skeletonOn ? ' on' : ''}`} onClick={() => setSkeletonOn(!skeletonOn)}>骨格 {skeletonOn ? 'ON' : 'OFF'}</button>
+        </div>)}
+    </div>
+  );
+  const endStage = stageGeometry(contentBox);
+  const endAspect = cropAspect(contentBox, videoSize[0], videoSize[1]);
 
   return (
     <main className="app">
       <header><h1>DARTS FORM CHECK</h1><p>動画は端末内でのみ解析され、外部送信されません。</p></header>
 
+      {(!result || settingsOpen) && (
       <section className="card">
         <div className="row">
-          <label>利き手
-            <select value={settings.handedness} onChange={(e) => setSettings({ ...settings, handedness: e.target.value as Settings['handedness'] })}>
-              <option value="right">右</option><option value="left">左</option>
-            </select></label>
-          <label>動画種別
-            <select value={settings.videoKind} onChange={(e) => setSettings({ ...settings, videoKind: e.target.value as Settings['videoKind'] })}>
-              <option value="dartslive">DARTSLIVE配信</option><option value="normal">通常撮影</option>
-            </select></label>
-          <label>カメラアングル
-            <select value={settings.angleChoice} onChange={(e) => setSettings({ ...settings, angleChoice: e.target.value as Settings['angleChoice'] })}>
+          <label>利き手<select value={settings.handedness} onChange={(e) => setSettings({ ...settings, handedness: e.target.value as Settings['handedness'] })}>
+              <option value="right">右</option><option value="left">左</option></select></label>
+          <label>動画種別<select value={settings.videoKind} onChange={(e) => setSettings({ ...settings, videoKind: e.target.value as Settings['videoKind'] })}>
+              <option value="dartslive">DARTSLIVE配信</option><option value="normal">通常撮影</option></select></label>
+          <label>カメラアングル<select value={settings.angleChoice} onChange={(e) => setSettings({ ...settings, angleChoice: e.target.value as Settings['angleChoice'] })}>
               <option value="auto">自動判定</option><option value="front">正面</option>
-              <option value="side">横</option><option value="back">背面</option>
-            </select></label>
+              <option value="side">横</option><option value="back">背面</option></select></label>
         </div>
-        <label className="upload">
-          動画を選択
-          <input type="file" accept="video/*" onChange={(e) => e.target.files?.[0] && onFile(e.target.files[0])} />
-        </label>
-        <p className="hint">AndroidでGoogleドライブの動画を選ぶ場合：選択画面の「⋮」→「参照」→「ドライブ」、または先に端末へ保存してから選択してください。</p>
+        <label className="upload">動画を選択
+          <input type="file" accept="video/*" onChange={(e) => e.target.files?.[0] && onFile(e.target.files[0])} /></label>
+        <p className="hint">ドライブの動画：選択画面の「⋮」→「参照」→「ドライブ」</p>
         {error && <p className="error">{error}</p>}
-      </section>
+      </section>)}
 
-      {videoUrl && (
+      {videoUrl && !result && (
         <section className="card">
-          {!result && <p className="hint">枠の外を左右スワイプ：開始時刻／枠の内側・角・辺：枠調整</p>}
-          {result && (
-            <div className="row">
-              <button className={zoomRoi ? 'active' : ''} onClick={() => setZoomRoi(true)}>枠内拡大</button>
-              <button className={!zoomRoi ? 'active' : ''} onClick={() => setZoomRoi(false)}>全体表示</button>
-            </div>
-          )}
-          <div ref={playerRef} className={`playerWrap${result ? " resultMode" : ""}`} style={{ aspectRatio: `${viewAspect}`,
-              width: `min(100%, calc(55vh * ${viewAspect}))` }}>
-            <div className="zoomStage" style={{ width: `${stage.widthPct}%`, height: `${stage.heightPct}%`,
-              left: `${stage.leftPct}%`, top: `${stage.topPct}%` }}>
-            <video ref={videoRef} src={videoUrl} playsInline muted preload="metadata" controls={!!result && !zoomRoi}
-              onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onLoadedMetadata={(e) => {
-                const v = e.currentTarget;
-                const d = v.duration;
-                setDuration(d);
-                setTrim([0, Math.min(d, TRIM_DEFAULT_SEC)]);
-                if (v.videoWidth) setVideoSize([v.videoWidth, v.videoHeight]);
-                void sampleContentBoxMulti(v, 0, Math.min(d, TRIM_DEFAULT_SEC)).then(setContentBox);
-              }} />
-            <canvas ref={overlayRef} className="overlay" />
-            {!result && (
-              <div className="roiBox"
-                style={{
-                  left: `${roiBox.x0 * 100}%`, top: `${roiBox.y0 * 100}%`,
-                  width: `${(roiBox.x1 - roiBox.x0) * 100}%`, height: `${(roiBox.y1 - roiBox.y0) * 100}%`,
-                }}
-                onPointerDown={(e) => {
-                  const handle = (e.target as HTMLElement).dataset.handle as RoiHandle | undefined;
-                  dragRef.current = { x: e.clientX, y: e.clientY, handle: handle ?? 'move' };
-                  (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-                }}
-                onPointerMove={(e) => {
-                  if (!dragRef.current) return;
-                  const parent = (e.currentTarget.parentElement as HTMLElement).getBoundingClientRect();
-                  const dx = (e.clientX - dragRef.current.x) / parent.width;
-                  const dy = (e.clientY - dragRef.current.y) / parent.height;
-                  const handle = dragRef.current.handle;
-                  dragRef.current = { x: e.clientX, y: e.clientY, handle };
-                  const cur = manualRoi ?? roiBox;
-                  if (handle === 'move') {
-                    const w = cur.x1 - cur.x0, h = cur.y1 - cur.y0;
-                    const x0 = Math.max(0, Math.min(1 - w, cur.x0 + dx));
-                    const y0 = Math.max(0, Math.min(1 - h, cur.y0 + dy));
-                    setManualRoi({ x0, y0, x1: x0 + w, y1: y0 + h });
-                  } else {
-                    setManualRoi(resizeRoi(cur, handle, dx, dy));
-                  }
-                }}
-                onPointerUp={() => { dragRef.current = null; }}
-                onPointerCancel={() => { dragRef.current = null; }}
-              >
-                {(['nw','n','ne','e','se','s','sw','w'] as RoiHandle[]).map((h) => (
-                  <span key={h} className={`roiHandle handle-${h}`} data-handle={h} />
-                ))}
+          <div className="dualPreview">
+            <div><div className="previewLabel">開始 START <span>{trim[0].toFixed(1)}s</span></div>{player}</div>
+            <div><div className="previewLabel">終了 END <span>{trim[1].toFixed(1)}s</span></div>
+              <div className="playerWrap" style={{ aspectRatio: `${endAspect}` }}>
+                <div className="zoomStage" style={{ width: `${endStage.widthPct}%`, height: `${endStage.heightPct}%`,
+                  left: `${endStage.leftPct}%`, top: `${endStage.topPct}%` }}>
+                  <video ref={endVideoRef} src={videoUrl} playsInline muted preload="metadata"
+                    onLoadedMetadata={(e) => { e.currentTarget.currentTime = trim[1]; }} />
+                </div>
               </div>
-            )}
-            {!result && (
-              <div className="scrubLayer"
-                onPointerDown={(e) => {
-                  scrubRef.current = { x: e.clientX, start: trim[0], width: trim[1] - trim[0] };
-                  videoRef.current?.pause();
-                  (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-                }}
-                onPointerMove={(e) => {
-                  const sc = scrubRef.current; if (!sc) return;
-                  const w = (e.currentTarget as HTMLElement).getBoundingClientRect().width;
-                  const dt = ((e.clientX - sc.x) / w) * scrubSecondsPerWidth(duration);
-                  applyStart(sc.start + dt, sc.width);
-                }}
-                onPointerUp={() => { scrubRef.current = null; }}
-                onPointerCancel={() => { scrubRef.current = null; }}
-              >
-              </div>
-            )}
             </div>
-            {!result && <span className="scrubBadge">開始 {trim[0].toFixed(1)}s 〜 終了 {trim[1].toFixed(1)}s</span>}
           </div>
-
+          <p className="hint">開始画面：枠外スワイプで開始時刻（終了も連動）／枠内は枠調整</p>
           {duration > 15 && (
             <div className="trim">
-              <p>長尺動画です。1投分（5〜15秒）の区間を選んでください。区間外は解析しません。</p>
-              <label>開始 {trim[0].toFixed(1)}s（終了も区間幅を保って連動します）
-                <input type="range" min={0} max={duration} step={0.1} value={trim[0]}
+              <label>開始 {trim[0].toFixed(1)}s<input type="range" min={0} max={duration} step={0.1} value={trim[0]}
                   onChange={(e) => applyStart(+e.target.value)} /></label>
-              <label>終了 {trim[1].toFixed(1)}s（区間幅 {(trim[1] - trim[0]).toFixed(1)}s／5〜15秒で微調整）
-                <input type="range" min={0} max={duration} step={0.1} value={trim[1]}
+              <label>終了 {trim[1].toFixed(1)}s（区間 {(trim[1] - trim[0]).toFixed(1)}s）<input type="range" min={0} max={duration} step={0.1} value={trim[1]}
                   onChange={(e) => setTrim(adjustTrimEnd(trim[0], +e.target.value, duration))} /></label>
-            </div>
-          )}
+            </div>)}
           <div className="row">
-            <label>解析範囲（ROI）
-              <select value={settings.roiPresetId}
+            <label>解析範囲（ROI）<select value={settings.roiPresetId}
                 onChange={(e) => { setSettings({ ...settings, roiPresetId: e.target.value }); setManualRoi(null); }}>
-                {ROI_PRESETS.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
-              </select></label>
+                {ROI_PRESETS.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}</select></label>
             <button onClick={() => setManualRoi(null)} disabled={!manualRoi}>枠をリセット</button>
           </div>
-          <p className="hint">枠の外側を左右にスワイプすると開始時刻が動きます。枠の内側は移動、角・辺は大きさ変更です。黒帯は自動で除外されます。</p>
-          <div className={result ? "" : "stickyBar"}>
+          <div className="stickyBar">
           {progress == null
-            ? <button className="primary" onClick={runAnalysis}>{result ? "再解析する" : "解析する"}</button>
+            ? <button className="primary" onClick={runAnalysis}>解析する</button>
             : <div className="row"><progress value={progress} max={100} /><span>{progress}%</span>
               <button onClick={() => { cancelRef.current.cancelled = true; }}>キャンセル</button></div>}
           </div>
-        </section>
-      )}
+        </section>)}
+
+      {videoUrl && result && settingsOpen && (
+        <section className="card">
+          <p className="hint">区間 {trim[0].toFixed(1)}s〜{trim[1].toFixed(1)}s。変更後は再解析してください。</p>
+          {duration > 15 && (
+            <div className="trim">
+              <label>開始 {trim[0].toFixed(1)}s<input type="range" min={0} max={duration} step={0.1} value={trim[0]}
+                  onChange={(e) => applyStart(+e.target.value)} /></label>
+              <label>終了 {trim[1].toFixed(1)}s<input type="range" min={0} max={duration} step={0.1} value={trim[1]}
+                  onChange={(e) => setTrim(adjustTrimEnd(trim[0], +e.target.value, duration))} /></label>
+            </div>)}
+          <div className="row">
+            <button className="primary" onClick={runAnalysis}>再解析する</button>
+            <button onClick={() => setSettingsOpen(false)}>閉じる</button>
+          </div>
+          {progress != null && <div className="row"><progress value={progress} max={100} /><span>{progress}%</span></div>}
+        </section>)}
 
       {result && (
+        <>
+        <div className="stickyViewer">
+          {player}
+          <div className="controlBar">
+            <button aria-label={playing ? '一時停止' : '再生'} onClick={() => { if (playing) videoRef.current?.pause(); else void videoRef.current?.play(); }}>{playing ? '⏸' : '▶'}</button>
+            <button onClick={() => { if (videoRef.current) { videoRef.current.pause(); videoRef.current.currentTime -= 0.033; } }}>−1コマ</button>
+            <button onClick={() => { if (videoRef.current) { videoRef.current.pause(); videoRef.current.currentTime += 0.033; } }}>+1コマ</button>
+            <div className="segment">
+              {[0.25, 0.5, 1].map((s) => (
+                <button key={s} className={speed === s ? 'active' : ''} onClick={() => { setSpeed(s); if (videoRef.current) videoRef.current.playbackRate = s; }}>{s}x</button>))}
+            </div>
+          </div>
+        </div>
+
+        <nav className="tabs">
+          {([['summary', 'サマリー'], ['phases', '4局面'], ['adjust', '調整']] as const).map(([id, label]) => (
+            <button key={id} className={tab === id ? 'active' : ''} onClick={() => setTab(id)}>{label}</button>))}
+        </nav>
+
         <section className="card">
-          <div className="row">
-            <strong>判定アングル: {ANGLE_LABELS[angle]}</strong>
-            {angleConfidence != null && <span>確信度 {Math.round(angleConfidence * 100)}%</span>}
-            <span>基準: {result.reference?.label ?? '—'}</span>
-            <label><input type="checkbox" checked={skeletonOn} onChange={(e) => setSkeletonOn(e.target.checked)} /> 骨格表示</label>
-          </div>
-          <p className="hint">アングルは「カメラから見た撮影方向」です（体の向きではありません）。</p>
-          {needAngleChoice && (
-            <div className="row warn">アングルの確信度が低めです。撮影方向を選んでください:
-              {(['front', 'side', 'back'] as CameraAngle[]).map((a) => (
-                <button key={a} onClick={() => { setAngle(a); setNeedAngleChoice(false); recompute(frames, a, rollAuto + rollManual, displayMode, manualPhases); }}>
-                  {ANGLE_LABELS[a]}</button>
-              ))}
-            </div>
-          )}
-          <div className="row">
-            {(['front', 'side', 'back'] as CameraAngle[]).map((a) => (
-              <button key={a} className={a === angle ? 'active' : ''}
-                onClick={() => { setAngle(a); recompute(frames, a, rollAuto + rollManual, displayMode, manualPhases); }}>
-                {ANGLE_LABELS[a]}</button>
-            ))}
-            <label>表示
-              <select value={displayMode} onChange={(e) => {
-                const m = e.target.value as DisplayMode; setDisplayMode(m);
-                recompute(frames, angle, rollAuto + rollManual, m, manualPhases);
-              }}>
-                <option value="absolute">画面絶対基準</option>
-                <option value="relative">構え時0°基準（相対変化）</option>
-              </select></label>
-          </div>
-          {displayMode === 'relative' && <p className="hint">構え自体の傾き評価は「画面絶対基準」で確認してください。</p>}
-          <label className="row">カメラ傾き手動調整 {rollManual.toFixed(1)}°
-            {settings.videoKind === 'dartslive' ? '（DARTSLIVEは自動推定OFF・0°固定）' : `（自動推定 ${rollAuto.toFixed(1)}°）`}
-            <input type="range" min={-5} max={5} step={0.1} value={rollManual}
-              onChange={(e) => {
-                const v = +e.target.value; setRollManual(v);
-                recompute(frames, angle, rollAuto + v, displayMode, manualPhases);
-              }} /></label>
-          {rollWarning && <p className="warn">{rollWarning}</p>}
-          {delegateNote && <p className="hint">{delegateNote}</p>}
-          {result.warnings.map((w) => <p key={w} className="warn">{w}</p>)}
-          {result.phases.confidence < 0.55 && <p className="badge">局面検出の確信度が低めです</p>}
-
-          <div className="row">
-            <button className={playing ? 'active' : ''} onClick={() => { showVideo(); void videoRef.current?.play(); }}>再生</button>
-            <button className={!playing ? 'active' : ''} onClick={() => videoRef.current?.pause()}>一時停止</button>
-            {[0.25, 0.5, 1].map((s) => (
-              <button key={s} className={speed === s ? 'active' : ''} onClick={() => { setSpeed(s); if (videoRef.current) videoRef.current.playbackRate = s; }}>{s}x</button>
-            ))}
-            <button onClick={() => { showVideo(); if (videoRef.current) { videoRef.current.pause(); videoRef.current.currentTime -= 0.033; } }}>−1コマ</button>
-            <button onClick={() => { showVideo(); if (videoRef.current) { videoRef.current.pause(); videoRef.current.currentTime += 0.033; } }}>+1コマ</button>
-          </div>
-          <div className="row">
-            {PHASE_LABELS.map(([key, label]) => (
-              <button key={key} className={activePhase === key ? 'active' : ''} onClick={() => { setActivePhase(key); showVideo(); if (videoRef.current) { videoRef.current.pause(); videoRef.current.currentTime = result.phases[key] as number; } }}>
-                {label} {(result.phases[key] as number).toFixed(2)}s</button>
-            ))}
-          </div>
-
-          <button aria-expanded={showAdjust} className={showAdjust ? "active" : ""} onClick={() => setShowAdjust(!showAdjust)}>{showAdjust ? "合わせ直しを閉じる" : "合わせ直す"}</button>
-          {showAdjust && (
-            <div className="adjust">
-              {PHASE_LABELS.map(([key, label]) => (
-                <div key={key} className="row"><span>{label}</span>
-                  <button onClick={() => adjustPhase(key, -0.5)}>−0.5s</button>
-                  <button onClick={() => adjustPhase(key, -0.033)}>−1コマ</button>
-                  <button onClick={() => adjustPhase(key, 0.033)}>+1コマ</button>
-                  <button onClick={() => adjustPhase(key, 0.5)}>+0.5s</button>
-                  <button onClick={() => adjustPhase(key, 'current')}>今の場面を{label}にする</button>
+          {tab === 'summary' && (<>
+            <div className="row"><strong>{ANGLE_LABELS[angle]}</strong>
+              {angleConfidence != null && <span>確信度 {Math.round(angleConfidence * 100)}%</span>}
+              <span>基準: {result.reference?.label ?? '—'}</span></div>
+            {angle === 'front' && result.eyeTilt && (
+              <div className="eyeCard"><h2>両目の傾き {result.eyeTilt.estimate && <span className="badge">目安</span>}</h2>
+                <div className="statGrid">
+                  <div><span>構え</span><strong>{fmt(result.eyeTilt.phaseValues.setup, '°')}</strong></div>
+                  <div><span>最深点</span><strong>{fmt(result.eyeTilt.phaseValues.takeback, '°')}</strong></div>
+                  <div><span>リリース</span><strong>{fmt(result.eyeTilt.phaseValues.release, '°')}</strong></div>
+                  <div><span>変化幅</span><strong>{fmt(result.eyeTilt.rangeDeg, '°')}</strong></div>
                 </div>
-              ))}
-              <button onClick={() => { setManualPhases(null); recompute(frames, angle, rollAuto + rollManual, displayMode, null); }}>
-                自動に戻す</button>
+                {Object.entries(result.eyeTilt.phaseOccluded).some(([, v]) => v) &&
+                  <p className="warn">遮蔽区間あり（目安）</p>}
+              </div>)}
+            <h2>要点サマリー</h2>
+            <h3>安定している良い点</h3>
+            <ul>{result.feedback.good.map((g) => <li key={g}>{g}</li>)}</ul>
+            <h3>改善のヒント</h3>
+            <ul>{result.feedback.improve.map((g) => <li key={g}>{g}</li>)}</ul>
+            <button onClick={() => setShowDetail(!showDetail)}>もっと詳しく見る</button>
+            {showDetail && (
+              <table className="metrics"><tbody>
+                {result.metrics.map((m) => (
+                  <tr key={m.id} className={result.feedback.highlightIds.includes(m.id) ? 'highlight' : ''}>
+                    <td>{m.label}{m.estimate && <span className="badge">目安</span>}</td>
+                    <td>{fmt(m.value, m.unit)}{m.note ? `（${m.note}）` : ''}</td></tr>))}
+              </tbody></table>)}
+          </>)}
+
+          {tab === 'phases' && (
+            <div className="snapGrid">
+              {PHASE_LABELS.map(([key, label]) => (
+                <figure key={key} className={activePhase === key ? 'activePhase' : ''}>
+                  <button className="snapButton" onClick={() => seekPhase(key)}>
+                    {snapshots[key] ? <img src={snapshots[key]} alt={label} /> : <div className="snapEmpty" />}
+                  </button>
+                  <figcaption>{label} {(result.phases[key] as number).toFixed(2)}s</figcaption>
+                </figure>))}
+            </div>)}
+
+          {tab === 'adjust' && (<>
+            {needAngleChoice && <p className="warn">アングルの確信度が低めです。撮影方向を選んでください。</p>}
+            <div className="row">
+              {(['front', 'side', 'back'] as CameraAngle[]).map((a) => (
+                <button key={a} className={a === angle ? 'active' : ''}
+                  onClick={() => { setAngle(a); setNeedAngleChoice(false); recompute(frames, a, rollAuto + rollManual, displayMode, manualPhases); }}>
+                  {ANGLE_LABELS[a]}</button>))}
+              <label>表示<select value={displayMode} onChange={(e) => {
+                  const m = e.target.value as DisplayMode; setDisplayMode(m);
+                  recompute(frames, angle, rollAuto + rollManual, m, manualPhases); }}>
+                  <option value="absolute">画面絶対基準</option>
+                  <option value="relative">構え時0°基準（相対変化）</option></select></label>
             </div>
-          )}
-
-          <div className="snapGrid">
-            {PHASE_LABELS.map(([key, label]) => (
-              <figure key={key} className={result.feedback.highlightIds.length && key === 'release' ? 'highlight' : ''}>
-                {snapshots[key] ? <img src={snapshots[key]} alt={label} /> : <div className="snapEmpty" />}
-                <figcaption>{label}</figcaption>
-              </figure>
-            ))}
-          </div>
-
-          {angle === 'front' && result.eyeTilt && (
-            <div className="eyeCard">
-              <h2>両目の傾き {result.eyeTilt.estimate && <span className="badge">目安</span>}</h2>
-              <div className="row">
-                <span>構え {fmt(result.eyeTilt.phaseValues.setup, '°')}</span>
-                <span>最深点 {fmt(result.eyeTilt.phaseValues.takeback, '°')}</span>
-                <span>リリース {fmt(result.eyeTilt.phaseValues.release, '°')}</span>
-                <span>変化幅 {fmt(result.eyeTilt.rangeDeg, '°')}（5-95%: {fmt(result.eyeTilt.p5p95Deg, '°')}）</span>
-              </div>
-              {Object.entries(result.eyeTilt.phaseOccluded).some(([, v]) => v) &&
-                <p className="warn">遮蔽区間あり（目安）。0.3秒超の遮蔽局面は計測不可と表示します。</p>}
+            <label className="toggleRow">骨格表示
+              <button role="switch" aria-checked={skeletonOn} className={`toggle${skeletonOn ? ' on' : ''}`}
+                onClick={() => setSkeletonOn(!skeletonOn)}><span /></button></label>
+            <label className="trimLabel">カメラ傾き手動調整 {rollManual.toFixed(1)}°
+              {settings.videoKind === 'dartslive' ? '（DARTSLIVEは0°固定）' : `（自動 ${rollAuto.toFixed(1)}°）`}
+              <input type="range" min={-5} max={5} step={0.1} value={rollManual}
+                onChange={(e) => { const v = +e.target.value; setRollManual(v);
+                  recompute(frames, angle, rollAuto + v, displayMode, manualPhases); }} /></label>
+            {rollWarning && <p className="warn">{rollWarning}</p>}
+            {delegateNote && <p className="hint">{delegateNote}</p>}
+            {result.warnings.map((w) => <p key={w} className="warn">{w}</p>)}
+            {result.phases.confidence < 0.55 && <p className="badge">局面検出の確信度が低めです</p>}
+            <div className="row">
+              <button aria-expanded={showAdjust} className={showAdjust ? 'active' : ''}
+                onClick={() => setShowAdjust(!showAdjust)}>{showAdjust ? '合わせ直しを閉じる' : '局面を合わせ直す'}</button>
+              <button onClick={() => setSettingsOpen(true)}>設定を編集／再解析</button>
             </div>
-          )}
-
-          <h2>要点サマリー</h2>
-          <h3>安定している良い点</h3>
-          <ul>{result.feedback.good.map((g) => <li key={g}>{g}</li>)}</ul>
-          <h3>改善のヒント</h3>
-          <ul>{result.feedback.improve.map((g) => <li key={g}>{g}</li>)}</ul>
-
-          <button onClick={() => setShowDetail(!showDetail)}>もっと詳しく見る</button>
-          {showDetail && (
-            <table className="metrics"><tbody>
-              {result.metrics.map((m) => (
-                <tr key={m.id} className={result.feedback.highlightIds.includes(m.id) ? 'highlight' : ''}>
-                  <td>{m.label}{m.estimate && <span className="badge">目安</span>}</td>
-                  <td>{fmt(m.value, m.unit)}{m.note ? `（${m.note}）` : ''}</td>
-                </tr>
-              ))}
-            </tbody></table>
-          )}
+            {showAdjust && (
+              <div className="adjust">
+                {PHASE_LABELS.map(([key, label]) => (
+                  <div key={key} className="row"><span>{label}</span>
+                    <button onClick={() => adjustPhase(key, -0.5)}>−0.5s</button>
+                    <button onClick={() => adjustPhase(key, -0.033)}>−1コマ</button>
+                    <button onClick={() => adjustPhase(key, 0.033)}>+1コマ</button>
+                    <button onClick={() => adjustPhase(key, 0.5)}>+0.5s</button>
+                    <button onClick={() => adjustPhase(key, 'current')}>今の場面にする</button>
+                  </div>))}
+                <button onClick={() => { setManualPhases(null); recompute(frames, angle, rollAuto + rollManual, displayMode, null); }}>自動に戻す</button>
+              </div>)}
+          </>)}
         </section>
-      )}
+        </>)}
     </main>
   );
 }
