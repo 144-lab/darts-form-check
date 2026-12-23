@@ -5,6 +5,7 @@ import { estimateRoll } from '../engine/cameraRoll';
 import { ROI_PRESETS, resizeRoi, roiInVideoSpace, type Roi, type RoiHandle } from '../engine/roi';
 import type { CameraAngle, DisplayMode, FrameSample, PhaseTimes } from '../engine/types';
 import { sampleContentBoxMulti, scanVideo } from '../inference/scan';
+import { cropAspect, FULL_BOX, stageGeometry } from '../engine/zoom';
 import { adjustTrimEnd, scrubSecondsPerWidth, slideTrim, TRIM_DEFAULT_SEC } from '../engine/trim';
 import { appendHistory, loadSettings, saveSettings, type Settings } from '../storage/store';
 
@@ -40,6 +41,7 @@ export default function App() {
   const [playing, setPlaying] = useState(false);
   const [speed, setSpeed] = useState(1);
   const [activePhase, setActivePhase] = useState<string | null>(null);
+  const [zoomRoi, setZoomRoi] = useState(true);
   const playerRef = useRef<HTMLDivElement>(null);
   const showVideo = () => playerRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
   const [delegateNote, setDelegateNote] = useState('');
@@ -71,9 +73,12 @@ export default function App() {
     const video = videoRef.current;
     if (!video || !video.videoWidth) return;
     const canvas = document.createElement('canvas');
-    const scale = Math.min(1, 480 / video.videoWidth);
-    canvas.width = Math.round(video.videoWidth * scale);
-    canvas.height = Math.round(video.videoHeight * scale);
+    const crop = roiBox;
+    const cw = Math.max(2, (crop.x1 - crop.x0) * video.videoWidth);
+    const ch = Math.max(2, (crop.y1 - crop.y0) * video.videoHeight);
+    const scale = Math.min(1, 480 / cw);
+    canvas.width = Math.round(cw * scale);
+    canvas.height = Math.round(ch * scale);
     const ctx = canvas.getContext('2d')!;
     const out: Record<string, string> = {};
     const prevTime = video.currentTime;
@@ -84,7 +89,7 @@ export default function App() {
         setTimeout(resolve, 800);
         video.currentTime = phases[key] as number;
       });
-      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      ctx.drawImage(video, crop.x0 * video.videoWidth, crop.y0 * video.videoHeight, cw, ch, 0, 0, canvas.width, canvas.height);
       out[key] = canvas.toDataURL('image/jpeg', 0.8);
     }
     video.currentTime = prevTime;
@@ -175,7 +180,7 @@ export default function App() {
       const video = videoRef.current, canvas = overlayRef.current;
       if (!video || !canvas || !result) return;
       const rect = video.getBoundingClientRect();
-      if (canvas.width !== Math.round(rect.width)) { canvas.width = Math.round(rect.width); canvas.height = Math.round(rect.height); }
+      if (canvas.width !== Math.round(rect.width) || canvas.height !== Math.round(rect.height)) { canvas.width = Math.round(rect.width); canvas.height = Math.round(rect.height); }
       const ctx = canvas.getContext('2d')!;
       ctx.clearRect(0, 0, canvas.width, canvas.height);
       if (!skeletonOn) return;
@@ -225,6 +230,12 @@ export default function App() {
   // detected content rect so portrait letterboxed videos get a strip-sized box.
   const roiBox = manualRoi ?? roiInVideoSpace(presetRoi, contentBox);
 
+  // Zoom: pre-analysis shows content (black bars hidden); post-analysis
+  // defaults to ROI crop, toggleable to full video.
+  const viewBox = result ? (zoomRoi ? roiBox : FULL_BOX) : contentBox;
+  const viewAspect = cropAspect(viewBox, videoSize[0], videoSize[1]);
+  const stage = stageGeometry(viewBox);
+
   const seekPreview = (t: number) => {
     const v = videoRef.current;
     if (v && Math.abs(v.currentTime - t) > 0.03) v.currentTime = t;
@@ -265,9 +276,17 @@ export default function App() {
       {videoUrl && (
         <section className="card">
           {!result && <p className="hint">枠の外を左右スワイプ：開始時刻／枠の内側・角・辺：枠調整</p>}
-          <div ref={playerRef} className={`playerWrap${result ? " resultMode" : ""}`} style={{ aspectRatio: `${videoSize[0]} / ${videoSize[1]}`,
-              width: `min(100%, calc(55vh * ${videoSize[0] / videoSize[1]}))` }}>
-            <video ref={videoRef} src={videoUrl} playsInline muted preload="metadata" controls={!!result}
+          {result && (
+            <div className="row">
+              <button className={zoomRoi ? 'active' : ''} onClick={() => setZoomRoi(true)}>枠内拡大</button>
+              <button className={!zoomRoi ? 'active' : ''} onClick={() => setZoomRoi(false)}>全体表示</button>
+            </div>
+          )}
+          <div ref={playerRef} className={`playerWrap${result ? " resultMode" : ""}`} style={{ aspectRatio: `${viewAspect}`,
+              width: `min(100%, calc(55vh * ${viewAspect}))` }}>
+            <div className="zoomStage" style={{ width: `${stage.widthPct}%`, height: `${stage.heightPct}%`,
+              left: `${stage.leftPct}%`, top: `${stage.topPct}%` }}>
+            <video ref={videoRef} src={videoUrl} playsInline muted preload="metadata" controls={!!result && !zoomRoi}
               onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onLoadedMetadata={(e) => {
                 const v = e.currentTarget;
                 const d = v.duration;
@@ -329,9 +348,10 @@ export default function App() {
                 onPointerUp={() => { scrubRef.current = null; }}
                 onPointerCancel={() => { scrubRef.current = null; }}
               >
-                <span className="scrubBadge">開始 {trim[0].toFixed(1)}s 〜 終了 {trim[1].toFixed(1)}s</span>
               </div>
             )}
+            </div>
+            {!result && <span className="scrubBadge">開始 {trim[0].toFixed(1)}s 〜 終了 {trim[1].toFixed(1)}s</span>}
           </div>
 
           {duration > 15 && (
