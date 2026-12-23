@@ -30,7 +30,7 @@ export function decideEyeSource(frames: FrameSample[]): 'face' | 'pose' | 'none'
 function rawTilt(f: FrameSample, source: 'face' | 'pose'): number | null {
   if (source === 'face') {
     if (!f.eyes || f.eyes.source !== 'face') return null;
-    return lineAngleDeg(f.eyes.left, f.eyes.right);
+    return f.eyes.faceLine?.rollDeg ?? lineAngleDeg(f.eyes.left, f.eyes.right);
   }
   if (!f.pose) return null;
   return lineAngleDeg(f.pose[POSE.leftEye], f.pose[POSE.rightEye]);

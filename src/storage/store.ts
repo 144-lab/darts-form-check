@@ -3,6 +3,7 @@ export interface Settings {
   angleChoice: 'auto' | 'front' | 'side' | 'back';
   videoKind: 'normal' | 'dartslive';
   roiPresetId: string;
+  accuracy: 'full' | 'heavy';
 }
 export interface HistoryEntry {
   at: string; angle: string; eyeRangeDeg: number | null; summary: string;
@@ -13,9 +14,9 @@ const HKEY = 'darts-form-check-history';
 export function loadSettings(): Settings {
   try {
     const raw = localStorage.getItem(SKEY);
-    if (raw) return { handedness: 'right', angleChoice: 'auto', videoKind: 'dartslive', roiPresetId: 'dartslive-standard', ...JSON.parse(raw) };
+    if (raw) return { handedness: 'right', angleChoice: 'auto', videoKind: 'dartslive', roiPresetId: 'dartslive-standard', accuracy: 'full', ...JSON.parse(raw) };
   } catch { /* ignore */ }
-  return { handedness: 'right', angleChoice: 'auto', videoKind: 'dartslive', roiPresetId: 'dartslive-standard' };
+  return { handedness: 'right', angleChoice: 'auto', videoKind: 'dartslive', roiPresetId: 'dartslive-standard', accuracy: 'full' };
 }
 export function saveSettings(s: Settings) {
   try { localStorage.setItem(SKEY, JSON.stringify(s)); } catch { /* ignore */ }

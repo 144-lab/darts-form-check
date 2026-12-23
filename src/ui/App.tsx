@@ -51,8 +51,35 @@ export default function App() {
   const [curTime, setCurTime] = useState(0);
   const [recent, setRecent] = useState<Awaited<ReturnType<typeof listRecent>>>([]);
   const [videoName, setVideoName] = useState('');
-  const [dotAdj, setDotAdj] = useState<Record<number, {x:number;y:number}>>({});
-  const [dotDrag, setDotDrag] = useState<number | null>(null);
+  type Part = 'face' | 'shoulder' | 'elbow' | 'hand';
+  const [selectedPart, setSelectedPart] = useState<Part | null>(null);
+  const [manualAdj, setManualAdj] = useState<Record<string, {x:number;y:number}>>({});
+  const [undoStack, setUndoStack] = useState<Record<string, {x:number;y:number}>[]>([]);
+  const manualAdjRef = useRef<Record<string, {x:number;y:number}>>({});
+  const [dragGuide, setDragGuide] = useState<{x:number;y:number;label:string} | null>(null);
+  const partIdx = (part: Part) => part === 'shoulder' ? (settings.handedness === 'right' ? 12 : 11)
+    : part === 'elbow' ? (settings.handedness === 'right' ? 14 : 13) : (settings.handedness === 'right' ? 16 : 15);
+  const applyManual = (fr: FrameSample[], adj: Record<string, {x:number;y:number}>) => {
+    if (!Object.keys(adj).length) return fr;
+    const out = fr.map((f) => ({ ...f, pose: f.pose ? f.pose.map((l) => ({ ...l })) : f.pose,
+      eyes: f.eyes ? { ...f.eyes, left: { ...f.eyes.left }, right: { ...f.eyes.right },
+        faceLine: f.eyes.faceLine ? { ...f.eyes.faceLine, top: { ...f.eyes.faceLine.top }, bottom: { ...f.eyes.faceLine.bottom } } : undefined } : f.eyes }));
+    for (const [key, pt] of Object.entries(adj)) {
+      const [ts, part] = key.split(':'); const t = parseFloat(ts);
+      let frame = out[0]; for (const f of out) if (Math.abs(f.t - t) < Math.abs(frame.t - t)) frame = f;
+      if (!frame) continue;
+      if (part === 'faceTop' || part === 'faceBottom') {
+        if (frame.eyes?.faceLine) {
+          if (part === 'faceTop') frame.eyes.faceLine.top = pt; else frame.eyes.faceLine.bottom = pt;
+          const { top, bottom } = frame.eyes.faceLine;
+          frame.eyes.faceLine.rollDeg = Math.atan2(bottom.x - top.x, bottom.y - top.y) * 180 / Math.PI;
+        }
+      } else if (frame.pose) {
+        const idx = partIdx(part as Part); frame.pose[idx] = { ...frame.pose[idx], x: pt.x, y: pt.y };
+      }
+    }
+    return out;
+  };
   const playerRef = useRef<HTMLDivElement>(null);
   const showVideo = () => playerRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
   const [delegateNote, setDelegateNote] = useState('');
@@ -72,9 +99,10 @@ export default function App() {
   const recompute = (
     fr: FrameSample[], ang: CameraAngle, roll: number, mode: DisplayMode,
     phases: PhaseTimes | null,
+    adj: Record<string, {x:number;y:number}> = manualAdj,
   ) => {
     if (!fr.length) return;
-    const r = analyze(fr, {
+    const r = analyze(applyManual(fr, adj), {
       handedness: settings.handedness, angle: ang, videoKind: settings.videoKind,
       rollDeg: roll, displayMode: mode, phases: phases ?? undefined,
     });
@@ -135,11 +163,11 @@ export default function App() {
     try {
       const scan = await scanVideo(video, {
         startSec: trim[0], endSec: trim[1], roiPreset: preset.roi,
-        manualRoi, useFace: wantFace,
+        manualRoi, useFace: wantFace, accuracy: settings.accuracy,
         onProgress: setProgress, signal: cancelRef.current,
       });
       setFrames(scan.frames);
-      setDelegateNote(scan.delegate === 'CPU' ? 'GPU推論が使えないためCPU推論で解析しました。' : '');
+      setDelegateNote(`モデル: ${scan.modelUsed ?? 'full'}${scan.delegate === 'CPU' ? ' / CPU推論' : ''}`);
       let ang: CameraAngle;
       if (settings.videoKind === 'dartslive') { ang = 'front'; setAngleConfidence(1); setNeedAngleChoice(false); }
       else if (settings.angleChoice !== 'auto') { ang = settings.angleChoice; setAngleConfidence(1); setNeedAngleChoice(false); }
@@ -218,7 +246,7 @@ export default function App() {
         }));
       }
       const throwBones: [number, number][] = settings.handedness === 'right' ? [[12, 14], [14, 16]] : [[11, 13], [13, 15]];
-      const bones: [number, number][] = [[11, 12], [11, 23], [12, 24], [23, 24], ...throwBones];
+      const bones: [number, number][] = selectedPart ? [] : [[11, 12], [11, 23], [12, 24], [23, 24], ...throwBones];
       ctx.strokeStyle = '#2DD4BF'; ctx.lineWidth = 2;
       for (const [a, b] of bones) {
         ctx.beginPath();
@@ -233,9 +261,20 @@ export default function App() {
         ctx.fillStyle = fill; ctx.fill();
         ctx.lineWidth = 1.5; ctx.strokeStyle = '#081217'; ctx.stroke();
       };
-      for (const i of throwSide) { const o = dotAdj[i] ?? {x:0,y:0}; dot(p[i].x+o.x, p[i].y+o.y, 5, '#ffffff'); }
-      dot(p[2].x, p[2].y, 3.5, '#67E8F9'); dot(p[5].x, p[5].y, 3.5, '#67E8F9');
-      if (frame.eyes) {
+      // Single point per part: when a part is selected its draggable handle
+      // (same zoomStage coordinates) is the point; canvas skips it.
+      if (!selectedPart) {
+        for (const i of throwSide) dot(p[i].x, p[i].y, 5, '#ffffff');
+        if (!frame.eyes?.faceLine) { dot(p[2].x, p[2].y, 3.5, '#67E8F9'); dot(p[5].x, p[5].y, 3.5, '#67E8F9'); }
+      }
+      if (frame.eyes && (!selectedPart || selectedPart === 'face')) {
+        if (frame.eyes.faceLine) {
+          const { top, bottom } = frame.eyes.faceLine;
+          ctx.strokeStyle = '#67E8F9'; ctx.lineWidth = 2;
+          ctx.beginPath(); ctx.moveTo(top.x * canvas.width, top.y * canvas.height);
+          ctx.lineTo(bottom.x * canvas.width, bottom.y * canvas.height); ctx.stroke();
+          if (!selectedPart) { dot(top.x, top.y, 3.5, '#67E8F9'); dot(bottom.x, bottom.y, 3.5, '#67E8F9'); }
+        }
         dot(frame.eyes.left.x, frame.eyes.left.y, 3, '#2DD4BF');
         dot(frame.eyes.right.x, frame.eyes.right.y, 3, '#2DD4BF');
         ctx.strokeStyle = '#67E8F9';
@@ -252,7 +291,7 @@ export default function App() {
     };
     draw();
     return () => cancelAnimationFrame(raf);
-  }, [result, skeletonOn, settings.handedness, dotAdj]);
+  }, [result, skeletonOn, settings.handedness, selectedPart]);
 
   const adjustPhase = (key: keyof PhaseTimes, delta: number | 'current') => {
     if (!result) return;
@@ -371,24 +410,54 @@ export default function App() {
               const w = (e.currentTarget as HTMLElement).getBoundingClientRect().width;
               applyStart(sc.start + ((e.clientX - sc.x) / w) * scrubSecondsPerWidth(duration), sc.width); }}
             onPointerUp={() => { scrubRef.current = null; }} onPointerCancel={() => { scrubRef.current = null; }} />)}
-      </div>
-{result && tab === 'phases' && skeletonOn && (() => {
+      
+{result && selectedPart && skeletonOn && (() => {
         const fr = result.frames.filter((f) => f.pose && !f.excluded);
         if (!fr.length) return null;
         let frame = fr[0]; for (const f of fr) if (Math.abs(f.t - curTime) < Math.abs(frame.t - curTime)) frame = f;
-        const idxs = settings.handedness === 'right' ? [14, 16, 2, 5] : [13, 15, 2, 5];
-        return idxs.map((i) => { const o = dotAdj[i] ?? {x:0,y:0}; const lm = frame.pose![i];
-          return <span key={i} className="dotHandle" style={{ left: `${(lm.x+o.x)*100}%`, top: `${(lm.y+o.y)*100}%` }}
-            onPointerDown={(e) => { setDotDrag(i); (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); }}
-            onPointerMove={(e) => { if (dotDrag !== i) return;
+        const label = { face: '顔', shoulder: '肩', elbow: '肘', hand: '手' }[selectedPart];
+        const points: { key: string; pt: {x:number;y:number} }[] = selectedPart === 'face'
+          ? (frame.eyes?.faceLine ? [
+              { key: 'faceTop', pt: frame.eyes.faceLine.top },
+              { key: 'faceBottom', pt: frame.eyes.faceLine.bottom }] : [])
+          : [{ key: selectedPart, pt: frame.pose![partIdx(selectedPart)] }];
+        return points.map(({ key, pt }) => (
+          <span key={key} className="dotHandle" style={{ left: `${pt.x * 100}%`, top: `${pt.y * 100}%` }}
+            onPointerDown={(e) => { setUndoStack((u) => [...u.slice(-19), manualAdj]);
+              (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); }}
+            onPointerMove={(e) => { if (!(e.buttons & 1)) return;
               const r = (e.currentTarget.parentElement as HTMLElement).getBoundingClientRect();
-              setDotAdj((d) => ({ ...d, [i]: { x: (e.clientX - r.left) / r.width - lm.x, y: (e.clientY - r.top) / r.height - lm.y } })); }}
-            onPointerUp={() => setDotDrag(null)} onPointerCancel={() => setDotDrag(null)} />; });
+              const nx = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+              const ny = Math.max(0, Math.min(1, (e.clientY - r.top) / r.height));
+              setDragGuide({ x: nx, y: ny, label });
+              const nextAdj = { ...manualAdjRef.current, [`${frame.t.toFixed(3)}:${key}`]: { x: nx, y: ny } }; manualAdjRef.current = nextAdj; setManualAdj(nextAdj); }}
+            onPointerUp={() => { setDragGuide(null);
+              recompute(frames, angle, rollAuto + rollManual, displayMode, manualPhases, manualAdjRef.current); }}
+            onPointerCancel={() => setDragGuide(null)} />));
       })()}
+      {dragGuide && <span className="dragGuide" style={{ left: `${dragGuide.x * 100}%`, top: `${dragGuide.y * 100}%` }}>＋{dragGuide.label}</span>}
+      </div>
       {result && (
         <div className="chipRow">
           <button className={`chip${zoomRoi ? ' on' : ''}`} onClick={() => setZoomRoi(!zoomRoi)}>{zoomRoi ? '枠内拡大' : '全体'}</button>
           <button className={`chip${skeletonOn ? ' on' : ''}`} onClick={() => setSkeletonOn(!skeletonOn)}>骨格 {skeletonOn ? 'ON' : 'OFF'}</button>
+        </div>)}
+      {result && (
+        <div className="partRail">
+          {([['face','顔'],['shoulder','肩'],['elbow','肘'],['hand','手']] as const).map(([part,label]) => (
+            <button key={part} className={selectedPart === part ? 'active' : ''}
+              onClick={() => setSelectedPart(selectedPart === part ? null : part)}>{label}</button>))}
+          <button disabled={!undoStack.length} onClick={() => {
+            const prev = undoStack[undoStack.length - 1]; if (!prev) return;
+            setUndoStack(undoStack.slice(0, -1)); manualAdjRef.current = prev; setManualAdj(prev);
+            recompute(frames, angle, rollAuto + rollManual, displayMode, manualPhases, prev); }}>戻る</button>
+          <button disabled={!selectedPart} onClick={() => {
+            const fr = result.frames.filter((f) => f.pose && !f.excluded); if (!fr.length || !selectedPart) return;
+            let frame = fr[0]; for (const f of fr) if (Math.abs(f.t - curTime) < Math.abs(frame.t - curTime)) frame = f;
+            const next = { ...manualAdj };
+            for (const k of Object.keys(next)) if (k.startsWith(`${frame.t.toFixed(3)}:`)) delete next[k];
+            setUndoStack((u) => [...u, manualAdj]); manualAdjRef.current = next; setManualAdj(next);
+            recompute(frames, angle, rollAuto + rollManual, displayMode, manualPhases, next); }}>自動</button>
         </div>)}
     </div>
   );
@@ -414,6 +483,8 @@ export default function App() {
           <label>カメラアングル<select value={settings.angleChoice} onChange={(e) => setSettings({ ...settings, angleChoice: e.target.value as Settings['angleChoice'] })}>
               <option value="auto">自動判定</option><option value="front">正面</option>
               <option value="side">横</option><option value="back">背面</option></select></label>
+          <label>精度<select value={settings.accuracy} onChange={(e) => setSettings({ ...settings, accuracy: e.target.value as Settings['accuracy'] })}>
+              <option value="full">標準(full)</option><option value="heavy">高精度(heavy・初回30MB取得)</option></select></label>
           {videoUrl && <button onClick={() => setChipOpen(false)}>閉じる</button>}
         </div>
         <label className="upload">動画を選択
@@ -547,7 +618,7 @@ export default function App() {
           </>)}
 
           {tab === 'phases' && (<>
-            <p className="hint">再生・コマ送りで止めたフレームを1タップ確定。肘・手首・両目のドットはドラッグ微調整可。</p>
+            <p className="hint">再生・コマ送りで止めたフレームを1タップ確定。右の部位ボタンで1部位だけ表示してドラッグ調整（数値にも反映）。</p>
             <div className="assignRow">
               {([['setup','構え'],['takeback','最深点'],['release','リリース'],['follow','フォロー']] as [keyof PhaseTimes,string][]).map(([key,label]) => (
                 <button key={key} className={activePhase === key ? 'active' : ''}

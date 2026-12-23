@@ -6,6 +6,7 @@ export interface InferenceEngine {
   pose: PoseLandmarker;
   face: FaceLandmarker | null;
   delegate: 'GPU' | 'CPU';
+  modelUsed: string;
   loadFace(): Promise<void>;
   close(): void;
 }
@@ -23,28 +24,45 @@ async function poseModelPath(): Promise<string> {
   return POSE_MODEL_LITE;
 }
 const FACE_MODEL = '/models/face_landmarker.task';
+export const HEAVY_URL = 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_heavy/float16/latest/pose_landmarker_heavy.task';
+/** Heavy (~30MB) exceeds Workers 25MiB, so fetch direct from official CDN
+ *  (CORS: Access-Control-Allow-Origin: * verified) and Cache-API it.
+ *  Opt-in only; any failure falls back to full. */
+async function heavyBuffer(): Promise<Uint8Array | null> {
+  try {
+    const cache = await caches.open('darts-form-check-models-v1');
+    let res = await cache.match(HEAVY_URL);
+    if (!res) { res = await fetch(HEAVY_URL); if (!res.ok) return null; await cache.put(HEAVY_URL, res.clone()); }
+    const buf = await res.arrayBuffer();
+    return buf.byteLength > 20_000_000 ? new Uint8Array(buf) : null;
+  } catch { return null; }
+}
 
-export async function createEngine(numPoses: number): Promise<InferenceEngine> {
+export async function createEngine(numPoses: number, accuracy: 'full' | 'heavy' = 'full'): Promise<InferenceEngine> {
   const fileset = await FilesetResolver.forVisionTasks(WASM_PATH);
   const POSE_MODEL = await poseModelPath();
+  const heavy = accuracy === 'heavy' ? await heavyBuffer() : null;
+  const modelUsed = heavy ? 'heavy' : (POSE_MODEL.includes('full') ? 'full' : 'lite');
+  const base = (delegate: 'GPU' | 'CPU') => heavy
+    ? { modelAssetBuffer: heavy, delegate } : { modelAssetPath: POSE_MODEL, delegate };
   let delegate: 'GPU' | 'CPU' = 'GPU';
   let pose: PoseLandmarker;
   try {
     pose = await PoseLandmarker.createFromOptions(fileset, {
-      baseOptions: { modelAssetPath: POSE_MODEL, delegate: 'GPU' },
+      baseOptions: base('GPU'),
       runningMode: 'VIDEO', numPoses,
       minPoseDetectionConfidence: 0.5, minPosePresenceConfidence: 0.5, minTrackingConfidence: 0.5,
     });
   } catch {
     delegate = 'CPU';
     pose = await PoseLandmarker.createFromOptions(fileset, {
-      baseOptions: { modelAssetPath: POSE_MODEL, delegate: 'CPU' },
+      baseOptions: base('CPU'),
       runningMode: 'VIDEO', numPoses,
       minPoseDetectionConfidence: 0.5, minPosePresenceConfidence: 0.5, minTrackingConfidence: 0.5,
     });
   }
   const engine: InferenceEngine = {
-    pose, face: null, delegate,
+    pose, face: null, delegate, modelUsed,
     async loadFace() {
       if (engine.face) return;
       try {
@@ -104,7 +122,24 @@ export function detectEyes(
   const inv = (p: { x: number; y: number }) => ({
     x: roi.x0 + p.x * (roi.x1 - roi.x0), y: roi.y0 + p.y * (roi.y1 - roi.y0),
   });
+  // Face centerline: PCA fit over midline points (glabella, nose bridge,
+  // nose tip, philtrum, chin) - stable when one eye is occluded by hand/dart.
+  const MIDLINE = [9, 168, 6, 197, 195, 5, 4, 1, 19, 94, 164, 0, 17, 18, 200, 199];
+  const pts = MIDLINE.map((i) => lm[i]).filter(Boolean);
+  const mx = pts.reduce((s, q) => s + q.x, 0) / pts.length;
+  const my = pts.reduce((s, q) => s + q.y, 0) / pts.length;
+  let sxx = 0, syy = 0, sxy = 0;
+  for (const q of pts) { sxx += (q.x - mx) ** 2; syy += (q.y - my) ** 2; sxy += (q.x - mx) * (q.y - my); }
+  const theta = 0.5 * Math.atan2(2 * sxy, sxx - syy);
+  let dx = Math.cos(theta), dy = Math.sin(theta);
+  if (dy < 0) { dx = -dx; dy = -dy; } // point downward
+  const half = Math.max(0.02, Math.sqrt(Math.max(sxx, syy) / pts.length) * 2);
+  const top = inv({ x: mx - dx * half, y: my - dy * half });
+  const bottom = inv({ x: mx + dx * half, y: my + dy * half });
+  // Roll = eye-line tilt implied by centerline (perpendicular), degrees.
+  const rollDeg = Math.atan2(dx, dy) * 180 / Math.PI;
   return {
+    faceLine: { top, bottom, rollDeg },
     left: inv(leftCrop), right: inv(rightCrop),
     distancePx: Math.hypot(rightCrop.x - leftCrop.x, rightCrop.y - leftCrop.y) * cropWidthPx,
     source: 'face',

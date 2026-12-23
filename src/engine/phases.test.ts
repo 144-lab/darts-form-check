@@ -66,3 +66,23 @@ describe('front depth throw vs setup micro-motion', () => {
     expect(p.release).toBeLessThanOrEqual(p.follow);
   });
 });
+
+describe('release-first bidirectional', () => {
+  it('DARTSLIVE-like small right-half player: phases ordered, not setup-clustered', () => {
+    const frames = throwFrames().map((f) => ({ ...f, pose: f.pose!.map((l) => ({
+      ...l, x: 0.55 + (l.x - 0.5) * 0.45, y: 0.25 + (l.y - 0.3) * 0.45 })) }));
+    const p = detectPhases(frames, 'right', 'front');
+    expect(p.setup).toBeLessThan(p.takeback);
+    expect(p.takeback).toBeLessThanOrEqual(p.release);
+    expect(p.release).toBeLessThan(p.follow);
+    expect(p.follow - p.setup).toBeGreaterThan(0.5);
+  });
+  it('setup is before takeback even when follow pose is stable longest', () => {
+    const frames = [...throwFrames()];
+    for (let i = 0; i < 36; i++) frames.push(makeFrame(3.4 + i / 12, {
+      [POSE.rightWrist]: { x: 0.60, y: 0.28 }, [POSE.rightElbow]: { x: 0.64, y: 0.38 } }));
+    const p = detectPhases(frames, 'right', 'front');
+    expect(p.setup).toBeLessThan(1.5);
+    expect(p.release).toBeLessThan(p.follow);
+  });
+});

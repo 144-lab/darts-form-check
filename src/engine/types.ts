@@ -19,6 +19,8 @@ export interface EyePoints {
   /** Inter-eye distance in inference-input pixels (for the 25px rule). */
   distancePx: number;
   source: 'face' | 'pose';
+  /** Face centerline (glabella->chin fit) for occlusion-stable roll. */
+  faceLine?: { top: Point; bottom: Point; rollDeg: number };
 }
 
 export interface FrameSample {

@@ -84,7 +84,10 @@ function raisedSegments(sig: Sig[]): { a: number; b: number; score: number }[] {
   return segs;
 }
 
-/** Strict sequential 4-phase detection: Setup -> Takeback -> Release -> Follow. */
+/** Release-first bidirectional search: find the single most prominent
+ *  release (extension/acceleration peak), then search backward for
+ *  takeback/setup and forward for follow-through. Prevents setup
+ *  micro-motion (or follow pose) being labelled as the whole throw. */
 export function detectPhases(
   frames: FrameSample[], handedness: Handedness, angle: CameraAngle,
 ): PhaseTimes {
@@ -93,62 +96,77 @@ export function detectPhases(
   if (sig.length < 8) {
     return { setup: t0, takeback: t0 + (t1 - t0) / 3, release: t0 + (2 * (t1 - t0)) / 3, follow: t1, confidence: 0.2 };
   }
+  const rawScore = sig.map((s) => angle === 'side' ? s.wristSpeed : s.depthScore);
+  // Smooth score (3-pt mean) so a one-frame jitter cannot become release.
+  const score = rawScore.map((v, i) => {
+    const a = rawScore[Math.max(0, i - 1)], c = rawScore[Math.min(rawScore.length - 1, i + 1)];
+    return (a + v + c) / 3;
+  });
   const segs = raisedSegments(sig).filter((s) => sig[s.b].t - sig[s.a].t >= 0.3);
   const seg = segs.length ? segs.reduce((m, s) => (s.score > m.score ? s : m)) : null;
-  const lo = seg ? seg.a : 0;
-  const hi = seg ? seg.b : sig.length - 1;
-
-  // Release: wrist-speed peak inside the raised segment (not preparation).
-  let releaseIdx = -1;
-  for (let i = lo; i <= hi; i++) {
-    if (seg && sig[i].t - sig[lo].t < 0.2 && sig[hi].t - sig[lo].t > 0.6) continue;
-    const sc=(j:number)=>angle==='side'?sig[j].wristSpeed:sig[j].depthScore;
-    if (releaseIdx < 0 || sc(i) >= sc(releaseIdx)) releaseIdx = i;
+  // Release candidates: raised frames; require elbow/forearm excursion in
+  // a +-0.6s window (real throw) so raised setup micro-motion loses.
+  let releaseIdx = -1, bestRel = -Infinity;
+  for (let i = 0; i < sig.length; i++) {
+    if (!sig[i].raised) continue;
+    // Not the first raised frame after hands-down prep (position jump).
+    const prevRaised = sig.slice(Math.max(0, i - 3), i).some((s) => s.raised && sig[i].t - s.t <= 0.3);
+    if (!prevRaised) continue;
+    const win = sig.filter((s) => Math.abs(s.t - sig[i].t) <= 0.6);
+    const elbowRange = Math.max(...win.map((s) => s.elbowAngle)) - Math.min(...win.map((s) => s.elbowAngle));
+    const foreRange = Math.max(...win.map((s) => s.forearmRatio)) - Math.min(...win.map((s) => s.forearmRatio));
+    const gate = Math.min(1, elbowRange / 30 + foreRange / 0.3);
+    const inSeg = !seg || (i >= seg.a && i <= seg.b) ? 1 : 0.4;
+    const v = score[i] * (0.1 + 0.9 * gate) * inSeg;
+    if (v > bestRel) { bestRel = v; releaseIdx = i; }
   }
-  const peakSpeed = angle==='side'?sig[releaseIdx].wristSpeed:sig[releaseIdx].depthScore;
+  if (releaseIdx < 0) releaseIdx = score.indexOf(Math.max(...score));
+  const peakSpeed = score[releaseIdx];
+  const lo = seg ? Math.min(seg.a, releaseIdx) : 0;
 
-  // Takeback: 0.08–1.2s before release; side = min elbow angle,
-  // front/back = wrist closest to face.
-  let takebackIdx = releaseIdx;
-  let best = Infinity;
-  for (let i = lo; i < releaseIdx; i++) {
+  // Backward: takeback = most drawn-in extremum 0.08-1.2s before release
+  // (min elbow angle + forearm ratio + wrist-face distance).
+  let takebackIdx = releaseIdx, best = Infinity;
+  for (let i = 0; i < releaseIdx; i++) {
     const dt = sig[releaseIdx].t - sig[i].t;
     if (dt < 0.08 || dt > 1.2) continue;
-    const v = angle === 'side' ? sig[i].elbowAngle : sig[i].elbowAngle + sig[i].forearmRatio * 60 + sig[i].wristFaceDist * 20;
+    const v = sig[i].elbowAngle + sig[i].forearmRatio * 60 + sig[i].wristFaceDist * 20;
     if (v < best) { best = v; takebackIdx = i; }
   }
-  if (takebackIdx === releaseIdx) takebackIdx = Math.max(lo, releaseIdx - 1);
+  if (takebackIdx === releaseIdx) takebackIdx = Math.max(0, releaseIdx - 1);
 
-  // Setup: last stable raised frame at least 0.12s before takeback,
-  // searching back up to 2s; else the segment start.
-  let setupIdx = lo;
-  for (let i = takebackIdx - 1; i >= lo; i--) {
+  // Backward further: setup = last stable raised frame >=0.12s before
+  // takeback (search up to 2.5s), else earliest raised before takeback.
+  let setupIdx = Math.max(0, takebackIdx - 1);
+  for (let i = takebackIdx - 1; i >= 0; i--) {
     const dt = sig[takebackIdx].t - sig[i].t;
-    if (dt > 2) break;
-    if (dt >= 0.12 && sig[i].wristSpeed <= Math.max(0.6, peakSpeed * 0.2)) { setupIdx = i; break; }
+    if (dt > 2.5) break;
+    if (!sig[i].raised) continue;
     setupIdx = i;
+    if (dt >= 0.12 && sig[i].raised && sig[i].wristSpeed <= Math.max(0.6, peakSpeed * 0.2)) break;
   }
   if (setupIdx >= takebackIdx) setupIdx = Math.max(0, takebackIdx - 1);
 
-  // Follow: elbow-extension peak 0.15–1.5s after release.
-  let followIdx = Math.min(sig.length - 1, releaseIdx + 1);
-  let bestElbow = -1;
+  // Forward: follow = extension completes: max elbow+forearm-z 0.15-1.5s
+  // after release, preferring where speed has decayed.
+  let followIdx = Math.min(sig.length - 1, releaseIdx + 1), bestFol = -Infinity;
   for (let i = releaseIdx + 1; i < sig.length; i++) {
     const dt = sig[i].t - sig[releaseIdx].t;
     if (dt > 1.5) break;
-    const ext = sig[i].elbowAngle + sig[i].forearmRatio * 40 - sig[i].wristZ * 30;
-    if (dt >= 0.15 && ext > bestElbow) { bestElbow = ext; followIdx = i; }
-  }
-  if (sig[followIdx].t - sig[releaseIdx].t < 0.15 && followIdx < sig.length - 1) {
-    followIdx = Math.min(sig.length - 1, followIdx + 1);
+    if (dt < 0.15) continue;
+    const ext = sig[i].elbowAngle / 180 + sig[i].forearmRatio - sig[i].wristZ;
+    const decay = 1 - Math.min(1, score[i] / Math.max(0.01, peakSpeed));
+    const v = ext + decay * 0.5;
+    if (v > bestFol) { bestFol = v; followIdx = i; }
   }
 
   let confidence = 0.85;
   if (!seg) confidence -= 0.35;
   if (peakSpeed < 1.2) confidence -= 0.3;
   if (sig[followIdx].t - sig[setupIdx].t < 0.5) confidence -= 0.25;
-  const elbowSpan = Math.max(...sig.slice(lo, hi + 1).map((s) => s.elbowAngle)) - Math.min(...sig.slice(lo, hi + 1).map((s) => s.elbowAngle));
+  const elbowSpan = Math.max(...sig.map((s) => s.elbowAngle)) - Math.min(...sig.map((s) => s.elbowAngle));
   if (angle !== 'side' && elbowSpan < 18) confidence -= 0.3;
+  void lo;
   return {
     setup: sig[setupIdx].t, takeback: sig[takebackIdx].t,
     release: sig[releaseIdx].t, follow: sig[followIdx].t,

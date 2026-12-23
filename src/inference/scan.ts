@@ -11,6 +11,7 @@ export interface ScanOptions {
   roiPreset: Roi; // in black-bar-stripped space
   manualRoi?: Roi | null; // full-video space, overrides preset
   useFace: boolean; // load Face (front confirmed/selected)
+  accuracy?: 'full' | 'heavy';
   fps?: number;
   onProgress?: (pct: number) => void;
   signal?: { cancelled: boolean };
@@ -20,6 +21,7 @@ export interface ScanResult {
   contentBox: Roi;
   roi: Roi;
   delegate: 'GPU' | 'CPU';
+  modelUsed?: string;
   blackoutCount: number;
 }
 
@@ -105,7 +107,7 @@ export async function scanVideo(video: HTMLVideoElement, opts: ScanOptions): Pro
   const fps = opts.fps ?? 12;
   const maxEdge = isIOS() ? 480 : 640;
   const numPoses = isIOS() ? 1 : 3;
-  const engine = await createEngine(numPoses);
+  const engine = await createEngine(numPoses, opts.accuracy ?? 'full');
   if (opts.useFace) await engine.loadFace();
 
   const canvas: HTMLCanvasElement | OffscreenCanvas =
@@ -207,7 +209,7 @@ export async function scanVideo(video: HTMLVideoElement, opts: ScanOptions): Pro
     engine.close();
     canvas.width = 0; canvas.height = 0;
   }
-  return { frames: filterArmOutliers(frames), contentBox, roi, delegate: engine.delegate, blackoutCount };
+  return { frames: filterArmOutliers(frames), contentBox, roi, delegate: engine.delegate, modelUsed: engine.modelUsed, blackoutCount };
 }
 
 /** Sample one frame and return the non-black content rect (both axes). */
