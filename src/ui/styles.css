@@ -47,3 +47,7 @@ progress { flex: 1; height: 18px; }
 .scrubBadge { position: absolute; left: 50%; bottom: 10px; transform: translateX(-50%);
   background: rgba(0,0,0,.72); color: #2DD4BF; border: 1px solid #2DD4BF; border-radius: 999px;
   padding: 4px 12px; font-size: 13px; font-weight: 700; white-space: nowrap; pointer-events: none; }
+
+button { min-height: 44px; touch-action: manipulation; cursor: pointer; }
+button:active { border-color: #67E8F9; color: #67E8F9; }
+.playerWrap.resultMode { touch-action: pan-y; }

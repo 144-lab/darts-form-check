@@ -37,6 +37,11 @@ export default function App() {
   const [skeletonOn, setSkeletonOn] = useState(true);
   const [showDetail, setShowDetail] = useState(false);
   const [showAdjust, setShowAdjust] = useState(false);
+  const [playing, setPlaying] = useState(false);
+  const [speed, setSpeed] = useState(1);
+  const [activePhase, setActivePhase] = useState<string | null>(null);
+  const playerRef = useRef<HTMLDivElement>(null);
+  const showVideo = () => playerRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
   const [delegateNote, setDelegateNote] = useState('');
   const videoRef = useRef<HTMLVideoElement>(null);
   const overlayRef = useRef<HTMLCanvasElement>(null);
@@ -260,10 +265,10 @@ export default function App() {
       {videoUrl && (
         <section className="card">
           {!result && <p className="hint">枠の外を左右スワイプ：開始時刻／枠の内側・角・辺：枠調整</p>}
-          <div className="playerWrap" style={{ aspectRatio: `${videoSize[0]} / ${videoSize[1]}`,
+          <div ref={playerRef} className={`playerWrap${result ? " resultMode" : ""}`} style={{ aspectRatio: `${videoSize[0]} / ${videoSize[1]}`,
               width: `min(100%, calc(55vh * ${videoSize[0] / videoSize[1]}))` }}>
             <video ref={videoRef} src={videoUrl} playsInline muted preload="metadata" controls={!!result}
-              onLoadedMetadata={(e) => {
+              onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onLoadedMetadata={(e) => {
                 const v = e.currentTarget;
                 const d = v.duration;
                 setDuration(d);
@@ -349,9 +354,9 @@ export default function App() {
             <button onClick={() => setManualRoi(null)} disabled={!manualRoi}>枠をリセット</button>
           </div>
           <p className="hint">枠の外側を左右にスワイプすると開始時刻が動きます。枠の内側は移動、角・辺は大きさ変更です。黒帯は自動で除外されます。</p>
-          <div className="stickyBar">
+          <div className={result ? "" : "stickyBar"}>
           {progress == null
-            ? <button className="primary" onClick={runAnalysis}>解析する</button>
+            ? <button className="primary" onClick={runAnalysis}>{result ? "再解析する" : "解析する"}</button>
             : <div className="row"><progress value={progress} max={100} /><span>{progress}%</span>
               <button onClick={() => { cancelRef.current.cancelled = true; }}>キャンセル</button></div>}
           </div>
@@ -404,22 +409,22 @@ export default function App() {
           {result.phases.confidence < 0.55 && <p className="badge">局面検出の確信度が低めです</p>}
 
           <div className="row">
-            <button onClick={() => videoRef.current?.play()}>再生</button>
-            <button onClick={() => videoRef.current?.pause()}>一時停止</button>
+            <button className={playing ? 'active' : ''} onClick={() => { showVideo(); void videoRef.current?.play(); }}>再生</button>
+            <button className={!playing ? 'active' : ''} onClick={() => videoRef.current?.pause()}>一時停止</button>
             {[0.25, 0.5, 1].map((s) => (
-              <button key={s} onClick={() => { if (videoRef.current) videoRef.current.playbackRate = s; }}>{s}x</button>
+              <button key={s} className={speed === s ? 'active' : ''} onClick={() => { setSpeed(s); if (videoRef.current) videoRef.current.playbackRate = s; }}>{s}x</button>
             ))}
-            <button onClick={() => { if (videoRef.current) { videoRef.current.pause(); videoRef.current.currentTime -= 0.033; } }}>−1コマ</button>
-            <button onClick={() => { if (videoRef.current) { videoRef.current.pause(); videoRef.current.currentTime += 0.033; } }}>+1コマ</button>
+            <button onClick={() => { showVideo(); if (videoRef.current) { videoRef.current.pause(); videoRef.current.currentTime -= 0.033; } }}>−1コマ</button>
+            <button onClick={() => { showVideo(); if (videoRef.current) { videoRef.current.pause(); videoRef.current.currentTime += 0.033; } }}>+1コマ</button>
           </div>
           <div className="row">
             {PHASE_LABELS.map(([key, label]) => (
-              <button key={key} onClick={() => { if (videoRef.current) videoRef.current.currentTime = result.phases[key] as number; }}>
+              <button key={key} className={activePhase === key ? 'active' : ''} onClick={() => { setActivePhase(key); showVideo(); if (videoRef.current) { videoRef.current.pause(); videoRef.current.currentTime = result.phases[key] as number; } }}>
                 {label} {(result.phases[key] as number).toFixed(2)}s</button>
             ))}
           </div>
 
-          <button onClick={() => setShowAdjust(!showAdjust)}>合わせ直す</button>
+          <button aria-expanded={showAdjust} className={showAdjust ? "active" : ""} onClick={() => setShowAdjust(!showAdjust)}>{showAdjust ? "合わせ直しを閉じる" : "合わせ直す"}</button>
           {showAdjust && (
             <div className="adjust">
               {PHASE_LABELS.map(([key, label]) => (
