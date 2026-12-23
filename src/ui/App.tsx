@@ -42,7 +42,6 @@ export default function App() {
   const overlayRef = useRef<HTMLCanvasElement>(null);
   const cancelRef = useRef({ cancelled: false });
   const dragRef = useRef<{ x: number; y: number; handle: RoiHandle | 'move' } | null>(null);
-  const [editMode, setEditMode] = useState<'time' | 'frame'>('time');
   const scrubRef = useRef<{ x: number; start: number; width: number } | null>(null);
   const [contentBox, setContentBox] = useState<Roi>({ x0: 0, y0: 0, x1: 1, y1: 1 });
   const [videoSize, setVideoSize] = useState<[number, number]>([16, 9]);
@@ -181,7 +180,7 @@ export default function App() {
       if (!frame?.pose) return;
       const p = frame.pose;
       const bones: [number, number][] = [[11, 12], [11, 13], [13, 15], [12, 14], [14, 16], [11, 23], [12, 24], [23, 24], [23, 25], [25, 27], [24, 26], [26, 28]];
-      ctx.strokeStyle = '#ffb020'; ctx.lineWidth = 2;
+      ctx.strokeStyle = '#2DD4BF'; ctx.lineWidth = 2;
       for (const [a, b] of bones) {
         ctx.beginPath();
         ctx.moveTo(p[a].x * canvas.width, p[a].y * canvas.height);
@@ -189,7 +188,7 @@ export default function App() {
         ctx.stroke();
       }
       if (frame.eyes) {
-        ctx.strokeStyle = '#35d3ff';
+        ctx.strokeStyle = '#67E8F9';
         ctx.beginPath();
         ctx.moveTo(frame.eyes.left.x * canvas.width, frame.eyes.left.y * canvas.height);
         ctx.lineTo(frame.eyes.right.x * canvas.width, frame.eyes.right.y * canvas.height);
@@ -260,30 +259,22 @@ export default function App() {
 
       {videoUrl && (
         <section className="card">
-          {!result && (
-            <div className="row modeToggle" role="tablist" aria-label="操作モード">
-              <button className={editMode === 'time' ? 'active' : ''} onClick={() => setEditMode('time')}>時刻合わせ</button>
-              <button className={editMode === 'frame' ? 'active' : ''} onClick={() => setEditMode('frame')}>枠調整</button>
-              <span className="hint">{editMode === 'time'
-                ? '画面を左右にスワイプして開始時刻を合わせてください'
-                : 'オレンジ枠をドラッグ／取っ手で調整してください'}</span>
-            </div>
-          )}
+          {!result && <p className="hint">枠の外を左右スワイプ：開始時刻／枠の内側・角・辺：枠調整</p>}
           <div className="playerWrap" style={{ aspectRatio: `${videoSize[0]} / ${videoSize[1]}`,
               width: `min(100%, calc(55vh * ${videoSize[0] / videoSize[1]}))` }}>
-            <video ref={videoRef} src={videoUrl} playsInline muted preload="metadata" controls={editMode === 'frame' || !!result}
+            <video ref={videoRef} src={videoUrl} playsInline muted preload="metadata" controls={!!result}
               onLoadedMetadata={(e) => {
                 const v = e.currentTarget;
                 const d = v.duration;
                 setDuration(d);
-                setTrim([0, Math.min(d, TRIM_DEFAULT_SEC)]); setEditMode('time');
+                setTrim([0, Math.min(d, TRIM_DEFAULT_SEC)]);
                 if (v.videoWidth) setVideoSize([v.videoWidth, v.videoHeight]);
                 void sampleContentBoxMulti(v, 0, Math.min(d, TRIM_DEFAULT_SEC)).then(setContentBox);
               }} />
             <canvas ref={overlayRef} className="overlay" />
             {!result && (
               <div className="roiBox"
-                style={{ pointerEvents: editMode === 'frame' ? 'auto' : 'none',
+                style={{
                   left: `${roiBox.x0 * 100}%`, top: `${roiBox.y0 * 100}%`,
                   width: `${(roiBox.x1 - roiBox.x0) * 100}%`, height: `${(roiBox.y1 - roiBox.y0) * 100}%`,
                 }}
@@ -317,7 +308,7 @@ export default function App() {
                 ))}
               </div>
             )}
-            {!result && editMode === 'time' && (
+            {!result && (
               <div className="scrubLayer"
                 onPointerDown={(e) => {
                   scrubRef.current = { x: e.clientX, start: trim[0], width: trim[1] - trim[0] };
@@ -357,7 +348,7 @@ export default function App() {
               </select></label>
             <button onClick={() => setManualRoi(null)} disabled={!manualRoi}>枠をリセット</button>
           </div>
-          <p className="hint">オレンジ枠はドラッグで移動、角・辺の丸い取っ手で大きさ変更できます。黒帯は自動で除外されます。</p>
+          <p className="hint">枠の外側を左右にスワイプすると開始時刻が動きます。枠の内側は移動、角・辺は大きさ変更です。黒帯は自動で除外されます。</p>
           <div className="stickyBar">
           {progress == null
             ? <button className="primary" onClick={runAnalysis}>解析する</button>
