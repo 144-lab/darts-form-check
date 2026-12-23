@@ -26,9 +26,50 @@ export function detectBlackBars(colMean: number[], rowMean: number[], threshold 
   // content strip <40% of frame height, so a tall black bar must not
   // discard detection on the other axis (or itself). Only an implausibly
   // thin strip (<12%) is treated as a dark scene on that axis.
-  if (x1 - x0 < 0.12) { x0 = 0; x1 = 1; }
-  if (y1 - y0 < 0.12) { y0 = 0; y1 = 1; }
+  // Abnormal size (implausibly thin strip on either axis, or tiny area):
+  // fall back to the full frame rather than cropping to nonsense.
+  if (x1 - x0 < 0.12 || y1 - y0 < 0.12 || (x1 - x0) * (y1 - y0) < 0.04) {
+    return { x0: 0, y0: 0, x1: 1, y1: 1 };
+  }
   return { x0, y0, x1, y1 };
+}
+
+/**
+ * Black-bar detection from per-column/row dark-pixel ratios (0..1).
+ * A row/column counts as bar when >=92% of its pixels are dark, so small
+ * overlays on the bar (LIVE badge, device UI, timestamp) do not break it.
+ */
+export function detectBlackBarsDarkRatio(colDark: number[], rowDark: number[], ratio = 0.92): Roi {
+  const span = (arr: number[]) => {
+    let a = 0, b = arr.length - 1;
+    while (a < arr.length && arr[a] >= ratio) a++;
+    while (b > a && arr[b] >= ratio) b--;
+    if (a >= arr.length) return [0, 1] as const;
+    return [a / arr.length, (b + 1) / arr.length] as const;
+  };
+  const [x0, x1] = span(colDark);
+  const [y0, y1] = span(rowDark);
+  if (x1 - x0 < 0.12 || y1 - y0 < 0.12 || (x1 - x0) * (y1 - y0) < 0.04) {
+    return { x0: 0, y0: 0, x1: 1, y1: 1 };
+  }
+  return { x0, y0, x1, y1 };
+}
+
+/** Combine content boxes from several sampled frames (median of each edge). */
+export function combineContentBoxes(boxes: Roi[]): Roi {
+  const full: Roi = { x0: 0, y0: 0, x1: 1, y1: 1 };
+  const valid = boxes.filter((b) => b.x1 - b.x0 >= 0.12 && b.y1 - b.y0 >= 0.12);
+  if (!valid.length) return full;
+  const med = (vals: number[]) => {
+    const v = [...vals].sort((a, b) => a - b);
+    return v[Math.floor(v.length / 2)];
+  };
+  const box = {
+    x0: med(valid.map((b) => b.x0)), y0: med(valid.map((b) => b.y0)),
+    x1: med(valid.map((b) => b.x1)), y1: med(valid.map((b) => b.y1)),
+  };
+  if (box.x1 - box.x0 < 0.12 || box.y1 - box.y0 < 0.12) return full;
+  return box;
 }
 
 /** Map a preset ROI (defined in black-bar-stripped space) to full-video space. */

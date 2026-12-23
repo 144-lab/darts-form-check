@@ -32,8 +32,9 @@ input[type=range] { width: 100%; }
 progress { flex: 1; height: 18px; }
 @media (max-width: 560px) { .snapGrid { grid-template-columns: repeat(2, 1fr); } }
 
-.roiHandle { position: absolute; width: 28px; height: 28px; margin: -14px; border-radius: 50%;
-  background: rgba(255,176,32,.9); border: 2px solid #161006; touch-action: none; }
+.roiHandle { position: absolute; width: 44px; height: 44px; margin: -22px; border-radius: 50%;
+  background: radial-gradient(circle, rgba(255,176,32,.95) 0 13px, rgba(255,176,32,.25) 14px 21px, transparent 22px);
+  touch-action: none; }
 .handle-nw { left: 0; top: 0; cursor: nwse-resize; } .handle-n { left: 50%; top: 0; cursor: ns-resize; }
 .handle-ne { left: 100%; top: 0; cursor: nesw-resize; } .handle-e { left: 100%; top: 50%; cursor: ew-resize; }
 .handle-se { left: 100%; top: 100%; cursor: nwse-resize; } .handle-s { left: 50%; top: 100%; cursor: ns-resize; }

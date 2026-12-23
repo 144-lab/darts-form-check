@@ -4,7 +4,7 @@ import { detectAngle } from '../engine/angleDetect';
 import { estimateRoll } from '../engine/cameraRoll';
 import { ROI_PRESETS, resizeRoi, roiInVideoSpace, type Roi, type RoiHandle } from '../engine/roi';
 import type { CameraAngle, DisplayMode, FrameSample, PhaseTimes } from '../engine/types';
-import { sampleContentBox, scanVideo } from '../inference/scan';
+import { sampleContentBoxMulti, scanVideo } from '../inference/scan';
 import { appendHistory, loadSettings, saveSettings, type Settings } from '../storage/store';
 
 const PHASE_LABELS: [keyof PhaseTimes, string][] = [
@@ -242,13 +242,14 @@ export default function App() {
           動画を選択
           <input type="file" accept="video/*" onChange={(e) => e.target.files?.[0] && onFile(e.target.files[0])} />
         </label>
+        <p className="hint">AndroidでGoogleドライブの動画を選ぶ場合：選択画面の「⋮」→「参照」→「ドライブ」、または先に端末へ保存してから選択してください。</p>
         {error && <p className="error">{error}</p>}
       </section>
 
       {videoUrl && (
         <section className="card">
           <div className="playerWrap" style={{ aspectRatio: `${videoSize[0]} / ${videoSize[1]}`,
-              width: `min(100%, calc(62vh * ${videoSize[0] / videoSize[1]}))` }}>
+              width: `min(100%, calc(55vh * ${videoSize[0] / videoSize[1]}))` }}>
             <video ref={videoRef} src={videoUrl} playsInline muted preload="metadata" controls
               onLoadedMetadata={(e) => {
                 const v = e.currentTarget;
@@ -256,9 +257,7 @@ export default function App() {
                 setDuration(d);
                 setTrim([0, Math.min(d, 15)]);
                 if (v.videoWidth) setVideoSize([v.videoWidth, v.videoHeight]);
-                const seekSample = () => setContentBox(sampleContentBox(v));
-                v.addEventListener('seeked', seekSample, { once: true });
-                try { v.currentTime = Math.min(0.5, Math.max(0, d / 10)); } catch { seekSample(); }
+                void sampleContentBoxMulti(v, 0, Math.min(d, 15)).then(setContentBox);
               }} />
             <canvas ref={overlayRef} className="overlay" />
             {!result && (
@@ -316,7 +315,7 @@ export default function App() {
                 onChange={(e) => { setSettings({ ...settings, roiPresetId: e.target.value }); setManualRoi(null); }}>
                 {ROI_PRESETS.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
               </select></label>
-            {manualRoi && <button onClick={() => setManualRoi(null)}>枠をプリセットに戻す</button>}
+            <button onClick={() => setManualRoi(null)} disabled={!manualRoi}>枠をリセット</button>
           </div>
           <p className="hint">オレンジ枠はドラッグで移動、角・辺の丸い取っ手で大きさ変更できます。黒帯は自動で除外されます。</p>
           <div className="stickyBar">

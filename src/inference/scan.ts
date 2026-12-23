@@ -1,5 +1,5 @@
 import {
-  bboxCenter, detectBlackBars, isBlackout, isPersonSwitch, isWalkBy, poseBbox,
+  bboxCenter, combineContentBoxes, detectBlackBars, detectBlackBarsDarkRatio, isBlackout, isPersonSwitch, isWalkBy, poseBbox,
   roiInVideoSpace, type Roi,
 } from '../engine/roi';
 import { POSE, type FrameSample } from '../engine/types';
@@ -69,7 +69,34 @@ function luminanceStats(ctx: CanvasRenderingContext2D | OffscreenCanvasRendering
   }
   const colMean = colIn.map((v, x) => (x % step === 0 ? v / Math.max(1, rowsUsed) : NaN))
     .filter((v) => !Number.isNaN(v));
-  return { mean, variance, colMean, rowMean };
+  // Dark-pixel ratios per sampled row/column: tolerant of small overlays
+  // (LIVE badge / device UI) sitting on the black bars.
+  const colDarkCount = new Array(w).fill(0), rowDarkCount = new Array(h).fill(0);
+  const colSamples = new Array(w).fill(0), rowSamples = new Array(h).fill(0);
+  for (let y = 0; y < h; y += step) {
+    for (let x = 0; x < w; x += step) {
+      const i = (y * w + x) * 4;
+      const lum = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+      const dark = lum < 24 ? 1 : 0;
+      colDarkCount[x] += dark; colSamples[x]++;
+      rowDarkCount[y] += dark; rowSamples[y]++;
+    }
+  }
+  const rowDark = rowDarkCount.map((v, y) => (y % step === 0 ? v / Math.max(1, rowSamples[y]) : NaN))
+    .filter((v) => !Number.isNaN(v));
+  // Column dark ratio over content rows only (same two-pass reason as means).
+  const colDarkIn = new Array(w).fill(0); let colRows = 0;
+  for (let y = yStart; y < yEnd; y += step) {
+    colRows++;
+    for (let x = 0; x < w; x += step) {
+      const i = (y * w + x) * 4;
+      const lum = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+      if (lum < 24) colDarkIn[x]++;
+    }
+  }
+  const colDark = colDarkIn.map((v, x) => (x % step === 0 ? v / Math.max(1, colRows) : NaN))
+    .filter((v) => !Number.isNaN(v));
+  return { mean, variance, colMean, rowMean, colDark, rowDark };
 }
 
 /** Single-pass scan: serialized seeks inside [startSec,endSec] only. */
@@ -96,6 +123,10 @@ export async function scanVideo(video: HTMLVideoElement, opts: ScanOptions): Pro
   const count = Math.max(2, Math.round(duration * fps));
 
   try {
+    // Multi-frame black-bar detection inside the trim range, skipping
+    // blackout frames, so a dark first frame cannot poison the ROI.
+    contentBox = await sampleContentBoxMulti(video, opts.startSec, opts.endSec);
+    roi = opts.manualRoi ?? roiInVideoSpace(opts.roiPreset, contentBox);
     for (let i = 0; i <= count; i++) {
       if (opts.signal?.cancelled) break;
       const t = opts.startSec + (duration * i) / count;
@@ -106,15 +137,6 @@ export async function scanVideo(video: HTMLVideoElement, opts: ScanOptions): Pro
         continue;
       }
       const vw = video.videoWidth, vh = video.videoHeight;
-      // First frame: black-bar detection on a small full-frame grab.
-      if (i === 0) {
-        const sw = 160, sh = Math.max(2, Math.round((160 * vh) / vw));
-        canvas.width = sw; canvas.height = sh;
-        ctx.drawImage(video, 0, 0, sw, sh);
-        const stats = luminanceStats(ctx, sw, sh);
-        contentBox = detectBlackBars(stats.colMean, stats.rowMean);
-        roi = opts.manualRoi ?? roiInVideoSpace(opts.roiPreset, contentBox);
-      }
       // Crop + downscale in one draw.
       const cropW = (roi.x1 - roi.x0) * vw, cropH = (roi.y1 - roi.y0) * vh;
       const scale = Math.min(1, maxEdge / Math.max(cropW, cropH));
@@ -164,6 +186,33 @@ export function sampleContentBox(video: HTMLVideoElement): Roi {
   try {
     ctx.drawImage(video, 0, 0, sw, sh);
     const stats = luminanceStats(ctx, sw, sh);
-    return detectBlackBars(stats.colMean, stats.rowMean);
+    if (isBlackout(stats.mean, stats.variance)) return full;
+    return detectBlackBarsDarkRatio(stats.colDark, stats.rowDark);
   } catch { return full; } finally { canvas.width = 0; }
+}
+
+/**
+ * Sample several representative frames (not just the head) and combine
+ * their content boxes by median. Blackout frames are skipped; if every
+ * sample is unusable, falls back to the full frame.
+ */
+export async function sampleContentBoxMulti(
+  video: HTMLVideoElement, startSec: number, endSec: number,
+): Promise<Roi> {
+  const full: Roi = { x0: 0, y0: 0, x1: 1, y1: 1 };
+  if (!video.videoWidth || !video.videoHeight) return full;
+  const span = Math.max(0, endSec - startSec);
+  const fracs = span > 1 ? [0.1, 0.3, 0.5, 0.7, 0.9] : [0.5];
+  const boxes: Roi[] = [];
+  for (const f of fracs) {
+    const ok = await seekTo(video, startSec + span * f, 1200);
+    if (!ok) continue;
+    const box = sampleContentBox(video);
+    // Full-frame result may be a blackout skip or genuinely no bars;
+    // keep it only if it is the sole sample type (median handles mix).
+    boxes.push(box);
+  }
+  if (!boxes.length) return full;
+  const nonFull = boxes.filter((b) => !(b.x0 === 0 && b.y0 === 0 && b.x1 === 1 && b.y1 === 1));
+  return combineContentBoxes(nonFull.length >= 2 ? nonFull : boxes);
 }
