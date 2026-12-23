@@ -189,10 +189,22 @@ export default function App() {
       ctx.clearRect(0, 0, canvas.width, canvas.height);
       if (!skeletonOn) return;
       const t = video.currentTime;
-      const frame = result.frames.reduce((best, f) =>
-        Math.abs(f.t - t) < Math.abs((best?.t ?? 1e9) - t) ? f : best, null as FrameSample | null);
-      if (!frame?.pose) return;
-      const p = frame.pose;
+      const fr = result.frames.filter((f) => f.pose && !f.excluded);
+      if (!fr.length) return;
+      let frame = fr[0];
+      for (const f of fr) if (Math.abs(f.t - t) < Math.abs(frame.t - t)) frame = f;
+      // Interpolate landmarks between bracketing samples so the skeleton
+      // tracks playback instead of stepping at the scan rate.
+      const after = fr.find((f) => f.t >= t);
+      const before = [...fr].reverse().find((f) => f.t <= t);
+      let p = frame.pose!;
+      if (before?.pose && after?.pose && after.t > before.t) {
+        const a = Math.max(0, Math.min(1, (t - before.t) / (after.t - before.t)));
+        p = before.pose.map((lm, i) => ({
+          x: lm.x + (after.pose![i].x - lm.x) * a,
+          y: lm.y + (after.pose![i].y - lm.y) * a,
+        }));
+      }
       const bones: [number, number][] = [[11, 12], [11, 13], [13, 15], [12, 14], [14, 16], [11, 23], [12, 24], [23, 24], [23, 25], [25, 27], [24, 26], [26, 28]];
       ctx.strokeStyle = '#2DD4BF'; ctx.lineWidth = 2;
       for (const [a, b] of bones) {
@@ -201,7 +213,18 @@ export default function App() {
         ctx.lineTo(p[b].x * canvas.width, p[b].y * canvas.height);
         ctx.stroke();
       }
+      // Clear joint dots on the throwing arm + eyes for visual verification.
+      const throwSide = settings.handedness === 'right' ? [12, 14, 16] : [11, 13, 15];
+      const dot = (x: number, y: number, r: number, fill: string) => {
+        ctx.beginPath(); ctx.arc(x * canvas.width, y * canvas.height, r, 0, Math.PI * 2);
+        ctx.fillStyle = fill; ctx.fill();
+        ctx.lineWidth = 1.5; ctx.strokeStyle = '#081217'; ctx.stroke();
+      };
+      for (const i of throwSide) dot(p[i].x, p[i].y, 5, '#ffffff');
+      dot(p[2].x, p[2].y, 3.5, '#67E8F9'); dot(p[5].x, p[5].y, 3.5, '#67E8F9');
       if (frame.eyes) {
+        dot(frame.eyes.left.x, frame.eyes.left.y, 3, '#2DD4BF');
+        dot(frame.eyes.right.x, frame.eyes.right.y, 3, '#2DD4BF');
         ctx.strokeStyle = '#67E8F9';
         ctx.beginPath();
         ctx.moveTo(frame.eyes.left.x * canvas.width, frame.eyes.left.y * canvas.height);
@@ -216,13 +239,13 @@ export default function App() {
     };
     draw();
     return () => cancelAnimationFrame(raf);
-  }, [result, skeletonOn]);
+  }, [result, skeletonOn, settings.handedness]);
 
   const adjustPhase = (key: keyof PhaseTimes, delta: number | 'current') => {
     if (!result) return;
     const base = manualPhases ?? result.phases;
     const next = { ...base };
-    if (delta === 'current') next[key] = videoRef.current?.currentTime ?? base[key];
+    if (delta === 'current') next[key] = Math.max(trim[0], Math.min(trim[1], videoRef.current?.currentTime ?? (base[key] as number)));
     else next[key] = Math.max(trim[0], Math.min(trim[1], (base[key] as number) + delta));
     setManualPhases(next);
     recompute(frames, angle, rollAuto + rollManual, displayMode, next);
@@ -253,10 +276,20 @@ export default function App() {
     if (v && !result && Math.abs(v.currentTime - trim[1]) > 0.05) v.currentTime = trim[1];
   }, [trim, result, videoUrl]);
 
+  const clampSeek = (t: number) => {
+    const v = videoRef.current; if (!v) return;
+    v.currentTime = Math.max(trim[0], Math.min(trim[1], t));
+  };
+  const togglePlay = () => {
+    const v = videoRef.current; if (!v) return;
+    if (playing) { v.pause(); return; }
+    if (v.currentTime >= trim[1] - 0.05 || v.currentTime < trim[0]) v.currentTime = trim[0];
+    void v.play();
+  };
   const seekPhase = (key: keyof PhaseTimes) => {
     if (!result) return;
     setActivePhase(key);
-    if (videoRef.current) { videoRef.current.pause(); videoRef.current.currentTime = result.phases[key] as number; }
+    if (videoRef.current) { videoRef.current.pause(); clampSeek(result.phases[key] as number); }
   };
   const player = (
     <div ref={playerRef} className={`playerWrap${result ? " resultMode" : ""}`} style={{ aspectRatio: `${viewAspect}`,
@@ -264,7 +297,9 @@ export default function App() {
       <div className="zoomStage" style={{ width: `${stage.widthPct}%`, height: `${stage.heightPct}%`,
         left: `${stage.leftPct}%`, top: `${stage.topPct}%` }}>
         <video ref={videoRef} src={videoUrl ?? undefined} playsInline muted preload="metadata"
-          onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onLoadedMetadata={(e) => {
+          onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)}
+          onTimeUpdate={(e) => { const v = e.currentTarget;
+            if (result && v.currentTime >= trim[1]) { v.pause(); v.currentTime = trim[1]; } }} onLoadedMetadata={(e) => {
             const v = e.currentTarget; if (result) return; const d = v.duration;
             setDuration(d); setTrim([0, Math.min(d, TRIM_DEFAULT_SEC)]);
             if (v.videoWidth) setVideoSize([v.videoWidth, v.videoHeight]);
@@ -391,9 +426,13 @@ export default function App() {
         <div className="stickyViewer">
           {player}
           <div className="controlBar">
-            <button aria-label={playing ? '一時停止' : '再生'} onClick={() => { if (playing) videoRef.current?.pause(); else void videoRef.current?.play(); }}>{playing ? '⏸' : '▶'}</button>
-            <button onClick={() => { if (videoRef.current) { videoRef.current.pause(); videoRef.current.currentTime -= 0.033; } }}>−1コマ</button>
-            <button onClick={() => { if (videoRef.current) { videoRef.current.pause(); videoRef.current.currentTime += 0.033; } }}>+1コマ</button>
+            <button aria-label={playing ? '一時停止' : '再生'} onClick={togglePlay}>
+              {playing
+                ? <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><rect x="2.5" y="2" width="4" height="12" rx="1" fill="#2DD4BF"/><rect x="9.5" y="2" width="4" height="12" rx="1" fill="#2DD4BF"/></svg>
+                : <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2.5v11l9-5.5z" fill="#2DD4BF"/></svg>}
+            </button>
+            <button onClick={() => { videoRef.current?.pause(); clampSeek((videoRef.current?.currentTime ?? trim[0]) - 0.033); }}>−1コマ</button>
+            <button onClick={() => { videoRef.current?.pause(); clampSeek((videoRef.current?.currentTime ?? trim[0]) + 0.033); }}>+1コマ</button>
             <div className="segment">
               {[0.25, 0.5, 1].map((s) => (
                 <button key={s} className={speed === s ? 'active' : ''} onClick={() => { setSpeed(s); if (videoRef.current) videoRef.current.playbackRate = s; }}>{s}x</button>))}

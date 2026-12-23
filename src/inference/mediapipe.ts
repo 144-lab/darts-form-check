@@ -11,11 +11,22 @@ export interface InferenceEngine {
 }
 
 const WASM_PATH = '/wasm';
-const POSE_MODEL = '/models/pose_landmarker_lite.task';
+const POSE_MODEL_LITE = '/models/pose_landmarker_lite.task';
+const POSE_MODEL_FULL = '/models/pose_landmarker_full.task';
+
+/** Prefer the full model when the binary is deployed; lite otherwise. */
+async function poseModelPath(): Promise<string> {
+  try {
+    const r = await fetch(POSE_MODEL_FULL, { method: 'HEAD' });
+    if (r.ok) return POSE_MODEL_FULL;
+  } catch { /* offline / not deployed */ }
+  return POSE_MODEL_LITE;
+}
 const FACE_MODEL = '/models/face_landmarker.task';
 
 export async function createEngine(numPoses: number): Promise<InferenceEngine> {
   const fileset = await FilesetResolver.forVisionTasks(WASM_PATH);
+  const POSE_MODEL = await poseModelPath();
   let delegate: 'GPU' | 'CPU' = 'GPU';
   let pose: PoseLandmarker;
   try {
@@ -66,9 +77,17 @@ export function detectPose(
   roi: Roi, prevCenter: { x: number; y: number } | null,
 ): Landmark[] | null {
   const result = engine.pose.detect(canvas as never);
+  // Pick the foreground thrower in ROI-crop coordinates: scoring after
+  // inverse-mapping biased toward full-frame center (0.5,0.45), which for
+  // a right-half ROI favoured audience members over the actual player.
   const candidates = (result.landmarks ?? []).map((lms) =>
-    inverseMapLandmarks(lms.map((l) => ({ x: l.x, y: l.y, z: l.z, visibility: l.visibility })), roi));
-  return pickForeground(candidates, prevCenter);
+    lms.map((l) => ({ x: l.x, y: l.y, z: l.z, visibility: l.visibility })));
+  const prevCrop = prevCenter ? {
+    x: (prevCenter.x - roi.x0) / Math.max(0.01, roi.x1 - roi.x0),
+    y: (prevCenter.y - roi.y0) / Math.max(0.01, roi.y1 - roi.y0),
+  } : null;
+  const picked = pickForeground(candidates, prevCrop);
+  return picked ? inverseMapLandmarks(picked, roi) : null;
 }
 
 export function detectEyes(

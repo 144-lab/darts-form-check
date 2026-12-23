@@ -1,26 +1,70 @@
 import { dist, jointAngleDeg } from './geometry';
 import { POSE, type CameraAngle, type FrameSample, type Handedness, type PhaseTimes } from './types';
 
-interface Sig { t: number; wristY: number; wristSpeed: number; elbowAngle: number; wristFaceDist: number }
+interface Sig {
+  t: number; wristY: number; wristSpeed: number; elbowAngle: number;
+  wristFaceDist: number; raised: boolean; torso: number;
+}
 
 function signals(frames: FrameSample[], handedness: Handedness): Sig[] {
   const wIdx = handedness === 'right' ? POSE.rightWrist : POSE.leftWrist;
   const eIdx = handedness === 'right' ? POSE.rightElbow : POSE.leftElbow;
   const sIdx = handedness === 'right' ? POSE.rightShoulder : POSE.leftShoulder;
-  const out: Sig[] = [];
-  let prev: { t: number; x: number; y: number } | null = null;
+  const hIdx = handedness === 'right' ? POSE.rightHip : POSE.leftHip;
+  const raw: { t: number; x: number; y: number }[] = [];
+  const base: Omit<Sig, 'wristSpeed'>[] = [];
   for (const f of frames) {
     if (!f.pose || f.excluded) continue;
-    const w = f.pose[wIdx];
-    const speed = prev && f.t > prev.t ? Math.hypot(w.x - prev.x, w.y - prev.y) / (f.t - prev.t) : 0;
-    out.push({
-      t: f.t, wristY: w.y, wristSpeed: speed,
-      elbowAngle: jointAngleDeg(f.pose[sIdx], f.pose[eIdx], w),
-      wristFaceDist: dist(w, f.pose[POSE.nose]),
+    const w = f.pose[wIdx], s = f.pose[sIdx], h = f.pose[hIdx];
+    // Torso length normalizes speeds/distances across letterboxed or
+    // differently-scaled videos (raw normalized coords compress motion).
+    const torso = Math.max(0.03, Math.hypot(s.x - h.x, s.y - h.y));
+    raw.push({ t: f.t, x: w.x, y: w.y });
+    base.push({
+      t: f.t, wristY: w.y, torso,
+      elbowAngle: jointAngleDeg(s, f.pose[eIdx], w),
+      wristFaceDist: dist(w, f.pose[POSE.nose]) / torso,
+      // Throwing wrist up around shoulder/face height. Preparation
+      // (both hands low holding darts) fails this gate.
+      raised: w.y <= s.y + 0.35 * torso,
     });
-    prev = { t: f.t, x: w.x, y: w.y };
   }
-  return out;
+  // 3-point median smoothing kills single-frame landmark jitter spikes
+  // that otherwise look like a release during preparation.
+  const sm = raw.map((p, i) => {
+    const a = raw[Math.max(0, i - 1)], b = p, c = raw[Math.min(raw.length - 1, i + 1)];
+    const med = (u: number, v: number, w: number) => [u, v, w].sort((m, n) => m - n)[1];
+    return { t: p.t, x: med(a.x, b.x, c.x), y: med(a.y, b.y, c.y) };
+  });
+  // Speed over a ±2-frame window: a single-frame step (arm entering the
+  // raised gate, landmark jump) must not outscore the real release.
+  return base.map((s, i) => {
+    const a = sm[Math.max(0, i - 2)], b = sm[Math.min(sm.length - 1, i + 2)];
+    const speed = b.t > a.t
+      ? Math.hypot(b.x - a.x, b.y - a.y) / (b.t - a.t) / s.torso
+      : 0;
+    return { ...s, wristSpeed: speed };
+  });
+}
+
+/** Raised-arm segments (gaps <=0.3s bridged), scored by motion amount. */
+function raisedSegments(sig: Sig[]): { a: number; b: number; score: number }[] {
+  const segs: { a: number; b: number; score: number }[] = [];
+  let a = -1, lastRaised = -1;
+  const flush = () => {
+    if (a < 0) return;
+    const slice = sig.slice(a, lastRaised + 1);
+    const travel = slice.reduce((sum, s) => sum + s.wristSpeed, 0);
+    const peak = Math.max(...slice.map((s) => s.wristSpeed));
+    segs.push({ a, b: lastRaised, score: peak + travel * 0.05 });
+    a = -1;
+  };
+  sig.forEach((s, i) => {
+    if (s.raised) { if (a < 0) a = i; lastRaised = i; }
+    else if (a >= 0 && s.t - sig[lastRaised].t > 0.3) flush();
+  });
+  flush();
+  return segs;
 }
 
 /** Strict sequential 4-phase detection: Setup -> Takeback -> Release -> Follow. */
@@ -28,45 +72,62 @@ export function detectPhases(
   frames: FrameSample[], handedness: Handedness, angle: CameraAngle,
 ): PhaseTimes {
   const sig = signals(frames, handedness);
-  if (sig.length < 4) {
-    const t0 = frames[0]?.t ?? 0, t1 = frames[frames.length - 1]?.t ?? t0;
+  const t0 = frames[0]?.t ?? 0, t1 = frames[frames.length - 1]?.t ?? t0;
+  if (sig.length < 8) {
     return { setup: t0, takeback: t0 + (t1 - t0) / 3, release: t0 + (2 * (t1 - t0)) / 3, follow: t1, confidence: 0.2 };
   }
-  // Setup: last stable (low wrist speed) frame in first 60% before main motion.
-  const maxSpeed = Math.max(...sig.map((s) => s.wristSpeed));
-  const motionStart = sig.findIndex((s) => s.wristSpeed > Math.max(0.25, maxSpeed * 0.35));
-  let setupIdx = 0;
-  const searchEnd = motionStart > 0 ? motionStart : Math.floor(sig.length * 0.4);
-  for (let i = 0; i < Math.max(1, searchEnd); i++) {
-    if (sig[i].wristSpeed <= Math.max(0.12, maxSpeed * 0.15)) setupIdx = i;
+  const segs = raisedSegments(sig).filter((s) => sig[s.b].t - sig[s.a].t >= 0.3);
+  const seg = segs.length ? segs.reduce((m, s) => (s.score > m.score ? s : m)) : null;
+  const lo = seg ? seg.a : 0;
+  const hi = seg ? seg.b : sig.length - 1;
+
+  // Release: wrist-speed peak inside the raised segment (not preparation).
+  let releaseIdx = -1;
+  for (let i = lo; i <= hi; i++) {
+    if (seg && sig[i].t - sig[lo].t < 0.2 && sig[hi].t - sig[lo].t > 0.6) continue;
+    if (releaseIdx < 0 || sig[i].wristSpeed >= sig[releaseIdx].wristSpeed) releaseIdx = i;
   }
-  // Release candidate region: after setup, wrist speed peak in latter part.
-  let releaseIdx = setupIdx + 1;
-  for (let i = setupIdx + 1; i < sig.length; i++) {
-    if (sig[i].wristSpeed >= sig[releaseIdx].wristSpeed) releaseIdx = i;
+  const peakSpeed = sig[releaseIdx].wristSpeed;
+
+  // Takeback: 0.08–1.2s before release; side = min elbow angle,
+  // front/back = wrist closest to face.
+  let takebackIdx = releaseIdx;
+  let best = Infinity;
+  for (let i = lo; i < releaseIdx; i++) {
+    const dt = sig[releaseIdx].t - sig[i].t;
+    if (dt < 0.08 || dt > 1.2) continue;
+    const v = angle === 'side' ? sig[i].elbowAngle : sig[i].wristFaceDist;
+    if (v < best) { best = v; takebackIdx = i; }
   }
-  // Takeback: between setup and release. Side: min elbow angle; front/back:
-  // wrist closest to face / turning point of wristY.
-  let takebackIdx = setupIdx;
-  for (let i = setupIdx; i <= releaseIdx; i++) {
-    if (angle === 'side') {
-      if (sig[i].elbowAngle <= sig[takebackIdx].elbowAngle) takebackIdx = i;
-    } else if (sig[i].wristFaceDist <= sig[takebackIdx].wristFaceDist) {
-      takebackIdx = i;
-    }
+  if (takebackIdx === releaseIdx) takebackIdx = Math.max(lo, releaseIdx - 1);
+
+  // Setup: last stable raised frame at least 0.12s before takeback,
+  // searching back up to 2s; else the segment start.
+  let setupIdx = lo;
+  for (let i = takebackIdx - 1; i >= lo; i--) {
+    const dt = sig[takebackIdx].t - sig[i].t;
+    if (dt > 2) break;
+    if (dt >= 0.12 && sig[i].wristSpeed <= Math.max(0.6, peakSpeed * 0.2)) { setupIdx = i; break; }
+    setupIdx = i;
   }
-  if (takebackIdx <= setupIdx) takebackIdx = Math.min(releaseIdx, setupIdx + 1);
-  // Follow: after release, elbow extension peak then speed decay.
-  let followIdx = sig.length - 1;
+  if (setupIdx >= takebackIdx) setupIdx = Math.max(0, takebackIdx - 1);
+
+  // Follow: elbow-extension peak 0.15–1.5s after release.
+  let followIdx = Math.min(sig.length - 1, releaseIdx + 1);
   let bestElbow = -1;
-  for (let i = releaseIdx; i < sig.length; i++) {
-    if (sig[i].elbowAngle > bestElbow) { bestElbow = sig[i].elbowAngle; followIdx = i; }
+  for (let i = releaseIdx + 1; i < sig.length; i++) {
+    const dt = sig[i].t - sig[releaseIdx].t;
+    if (dt > 1.5) break;
+    if (dt >= 0.15 && sig[i].elbowAngle > bestElbow) { bestElbow = sig[i].elbowAngle; followIdx = i; }
   }
-  // Confidence heuristics.
+  if (sig[followIdx].t - sig[releaseIdx].t < 0.15 && followIdx < sig.length - 1) {
+    followIdx = Math.min(sig.length - 1, followIdx + 1);
+  }
+
   let confidence = 0.85;
-  if (maxSpeed < 0.3) confidence -= 0.35;
-  if (releaseIdx <= takebackIdx) confidence -= 0.3;
-  if (sig.length < 15) confidence -= 0.15;
+  if (!seg) confidence -= 0.35;
+  if (peakSpeed < 1.2) confidence -= 0.3;
+  if (sig[followIdx].t - sig[setupIdx].t < 0.5) confidence -= 0.25;
   return {
     setup: sig[setupIdx].t, takeback: sig[takebackIdx].t,
     release: sig[releaseIdx].t, follow: sig[followIdx].t,

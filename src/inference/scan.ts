@@ -119,34 +119,40 @@ export async function scanVideo(video: HTMLVideoElement, opts: ScanOptions): Pro
   let prevBbox: Roi | null = null;
   let prevShoulderMid: { x: number; y: number } | null = null;
   let blackoutCount = 0;
-  const duration = Math.max(0.1, opts.endSec - opts.startSec);
-  const count = Math.max(2, Math.round(duration * fps));
 
   try {
     // Multi-frame black-bar detection inside the trim range, skipping
     // blackout frames, so a dark first frame cannot poison the ROI.
     contentBox = await sampleContentBoxMulti(video, opts.startSec, opts.endSec);
     roi = opts.manualRoi ?? roiInVideoSpace(opts.roiPreset, contentBox);
+    const runRange = async (a: number, b: number, rangeFps: number,
+      progFrom: number, progTo: number): Promise<FrameSample[]> => {
+    const out: FrameSample[] = [];
+    const duration = Math.max(0.1, b - a);
+    const count = Math.max(2, Math.round(duration * rangeFps));
     for (let i = 0; i <= count; i++) {
       if (opts.signal?.cancelled) break;
-      const t = opts.startSec + (duration * i) / count;
+      const t = a + (duration * i) / count;
       const ok = await seekTo(video, t);
-      opts.onProgress?.(Math.round((i / count) * 100));
+      opts.onProgress?.(Math.round(progFrom + (i / count) * (progTo - progFrom)));
       if (!ok || !video.videoWidth) {
-        frames.push({ t, pose: null, excluded: true });
+        out.push({ t, pose: null, excluded: true });
         continue;
       }
       const vw = video.videoWidth, vh = video.videoHeight;
       // Crop + downscale in one draw.
       const cropW = (roi.x1 - roi.x0) * vw, cropH = (roi.y1 - roi.y0) * vh;
-      const scale = Math.min(1, maxEdge / Math.max(cropW, cropH));
+      // Upscale small crops (letterboxed strip) toward maxEdge: the lite
+      // model loses the arm/eyes when the player is only ~150px tall.
+      const scale = Math.min(2.5, maxEdge / Math.max(cropW, cropH));
+      ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
       canvas.width = Math.max(2, Math.round(cropW * scale));
       canvas.height = Math.max(2, Math.round(cropH * scale));
       ctx.drawImage(video, roi.x0 * vw, roi.y0 * vh, cropW, cropH, 0, 0, canvas.width, canvas.height);
       const stats = luminanceStats(ctx, canvas.width, canvas.height);
       if (isBlackout(stats.mean, stats.variance)) {
         blackoutCount++;
-        frames.push({ t, pose: null, excluded: true });
+        out.push({ t, pose: null, excluded: true });
         continue;
       }
       const pose = detectPose(engine, canvas, roi, prevCenter);
@@ -165,8 +171,34 @@ export async function scanVideo(video: HTMLVideoElement, opts: ScanOptions): Pro
         if (prevShoulderMid && isPersonSwitch(prevShoulderMid, shoulderMid, shoulderW)) personSwitch = true;
         if (!excluded) { prevCenter = bboxCenter(bbox); prevBbox = bbox; prevShoulderMid = shoulderMid; }
       }
-      frames.push({ t, pose, eyes, faceValid: !!eyes, excluded, personSwitch });
+      out.push({ t, pose, eyes, faceValid: !!eyes, excluded, personSwitch });
     }
+    return out;
+    };
+    // Pass 1 at base fps, then a fine 30fps pass around the fastest
+    // wrist motion so release/takeback timing is not quantized to 1/12s.
+    const pass1 = await runRange(opts.startSec, opts.endSec, fps, 0, 70);
+    frames.push(...pass1);
+    let peakT: number | null = null, peakSpeed = 0;
+    let prevW: { t: number; x: number; y: number } | null = null;
+    for (const f of pass1) {
+      if (!f.pose || f.excluded) continue;
+      const w = f.pose[POSE.rightWrist]; const wl = f.pose[POSE.leftWrist];
+      if (prevW && f.t > prevW.t) {
+        const sp = Math.max(Math.hypot(w.x - prevW.x, w.y - prevW.y), Math.hypot(wl.x - prevW.x, wl.y - prevW.y)) / (f.t - prevW.t);
+        if (sp > peakSpeed) { peakSpeed = sp; peakT = f.t; }
+      }
+      prevW = { t: f.t, x: w.x, y: w.y };
+    }
+    if (peakT != null && !opts.signal?.cancelled) {
+      const a = Math.max(opts.startSec, peakT - 1.2);
+      const b = Math.min(opts.endSec, peakT + 1.2);
+      const fine = await runRange(a, b, 30, 70, 100);
+      const seen = new Set(frames.map((f) => Math.round(f.t * 1000)));
+      for (const f of fine) if (!seen.has(Math.round(f.t * 1000))) frames.push(f);
+      frames.sort((x, y) => x.t - y.t);
+    }
+    opts.onProgress?.(100);
   } finally {
     engine.close();
     canvas.width = 0; canvas.height = 0;

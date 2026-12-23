@@ -98,17 +98,19 @@ export function bboxArea(b: Roi) { return Math.max(0, b.x1 - b.x0) * Math.max(0,
 export function bboxCenter(b: Roi): Point { return { x: (b.x0 + b.x1) / 2, y: (b.y0 + b.y1) / 2 }; }
 
 /** Foreground thrower lock: area x center bias x proximity to previous center. */
-export function scoreCandidate(pose: Landmark[], prevCenter: Point | null): number {
+export function scoreCandidate(pose: Landmark[], prevCenter: Point | null,
+  center: Point = { x: 0.5, y: 0.45 }): number {
   const b = poseBbox(pose);
   const c = bboxCenter(b);
-  const centerBias = 1 - Math.min(1, Math.hypot(c.x - 0.5, c.y - 0.45) * 1.4);
+  const centerBias = 1 - Math.min(1, Math.hypot(c.x - center.x, c.y - center.y) * 1.4);
   const proximity = prevCenter ? 1 / (1 + dist(c, prevCenter) * 6) : 1;
   return bboxArea(b) * (0.35 + 0.65 * centerBias) * proximity;
 }
-export function pickForeground(candidates: Landmark[][], prevCenter: Point | null): Landmark[] | null {
+export function pickForeground(candidates: Landmark[][], prevCenter: Point | null,
+  center: Point = { x: 0.5, y: 0.45 }): Landmark[] | null {
   if (!candidates.length) return null;
   return candidates.reduce((best, c) =>
-    scoreCandidate(c, prevCenter) > scoreCandidate(best, prevCenter) ? c : best);
+    scoreCandidate(c, prevCenter, center) > scoreCandidate(best, prevCenter, center) ? c : best);
 }
 
 /** Person-switch suspicion: shoulder-midpoint jump > 1.5x reference length. */
