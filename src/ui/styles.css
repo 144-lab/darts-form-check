@@ -1,0 +1,33 @@
+* { box-sizing: border-box; }
+body { margin: 0; font-family: system-ui, -apple-system, "Hiragino Sans", sans-serif; background: #101418; color: #eef2f5; }
+.app { max-width: 880px; margin: 0 auto; padding: 12px; }
+header h1 { font-size: 22px; letter-spacing: .08em; margin: 8px 0 2px; }
+header p, .hint { color: #9fb0bd; font-size: 13px; }
+.card { background: #1a2129; border: 1px solid #2b3644; border-radius: 12px; padding: 14px; margin: 12px 0; }
+.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 0; }
+label { display: inline-flex; gap: 6px; align-items: center; font-size: 14px; }
+select, button { background: #242f3c; color: #eef2f5; border: 1px solid #3a4a5d; border-radius: 8px; padding: 8px 10px; font-size: 14px; }
+button.active { border-color: #ffb020; color: #ffb020; }
+button.primary { background: #ffb020; color: #161006; font-weight: 700; width: 100%; padding: 12px; }
+.upload { display: block; margin-top: 10px; padding: 14px; border: 1.5px dashed #3a4a5d; border-radius: 10px; text-align: center; cursor: pointer; }
+.upload input { display: none; }
+.playerWrap { position: relative; background: #000; border-radius: 10px; overflow: hidden; }
+.playerWrap video { width: 100%; display: block; max-height: 62vh; }
+.overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.roiBox { position: absolute; border: 2px solid #ffb020; border-radius: 4px; touch-action: none; cursor: move; background: rgba(255,176,32,.08); }
+.trim label { display: flex; flex-direction: column; align-items: stretch; margin: 6px 0; }
+input[type=range] { width: 100%; }
+.error { color: #ff7b72; } .warn { color: #ffb020; font-size: 13px; }
+.badge { background: #ffb020; color: #161006; border-radius: 6px; padding: 1px 6px; font-size: 12px; margin-left: 6px; }
+.snapGrid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 12px 0; }
+.snapGrid figure { margin: 0; }
+.snapGrid img, .snapEmpty { width: 100%; aspect-ratio: 16/10; object-fit: cover; background: #000; border-radius: 8px; }
+.snapGrid figure.highlight img { outline: 3px solid #ff7a1a; }
+.snapGrid figcaption { font-size: 12px; text-align: center; color: #c8d4de; margin-top: 4px; }
+.eyeCard { border: 1px solid #ffb020; border-radius: 10px; padding: 10px 14px; margin: 12px 0; }
+.metrics { width: 100%; border-collapse: collapse; font-size: 14px; }
+.metrics td { padding: 7px 8px; border-bottom: 1px solid #2b3644; }
+.metrics tr.highlight td { background: rgba(255,122,26,.14); }
+.adjust .row span { min-width: 130px; }
+progress { flex: 1; height: 18px; }
+@media (max-width: 560px) { .snapGrid { grid-template-columns: repeat(2, 1fr); } }
